@@ -1443,6 +1443,10 @@ static bool watchdog_patch_enabled() {
     return true; // Enabled by default to prevent console 30s timeout on PC
 }
 
+// Declared here, defined with the other loader-patch helpers below: every patch site reports a byte mismatch
+// loudly instead of silently not applying.
+static void say_patch_mismatch(uint32_t rva, const char* what);
+
 static void patch_xbox_watchdog(Module& m) {
     if (!watchdog_patch_enabled()) {
         static bool said = false;  // load() holds the loader mutex, so one module says it for the whole run
@@ -1463,6 +1467,8 @@ static void patch_xbox_watchdog(Module& m) {
             code[1] = 0xC0;
             code[2] = 0xC3; // ret
             std::fprintf(stderr, "[rt] loader: disabled Xbox hang watchdog thread at +0x%X\n", kWatchdogThreadRva);
+        } else {
+            say_patch_mismatch(kWatchdogThreadRva, "Xbox hang watchdog thread");
         }
     }
 
@@ -1472,6 +1478,8 @@ static void patch_xbox_watchdog(Module& m) {
         if (crash[0] == 0xC7 && crash[1] == 0x04 && crash[2] == 0x25) {
             std::memset(crash, 0x90, 12); // NOP out 'mov [0], 0' and 'int 3'
             std::fprintf(stderr, "[rt] loader: patched Xbox watchdog crash site at +0x%X -> NOP\n", kWatchdogCrashRva);
+        } else {
+            say_patch_mismatch(kWatchdogCrashRva, "Xbox watchdog crash site");
         }
     }
 }
@@ -1485,7 +1493,10 @@ static void patch_xbox_debug_break_tripwire(Module& m) {
     static constexpr uint8_t kCompareBefore[8] = {0x48, 0x3D, 0xFF, 0xFF, 0x1F, 0x00, 0x76, 0x01};
     if (m.size <= kTripwireRva + 1) return;
     uint8_t* p = m.base + kTripwireRva;
-    if (p[0] != 0xCC || std::memcmp(p - sizeof(kCompareBefore), kCompareBefore, sizeof(kCompareBefore)) != 0) return;
+    if (p[0] != 0xCC || std::memcmp(p - sizeof(kCompareBefore), kCompareBefore, sizeof(kCompareBefore)) != 0) {
+        say_patch_mismatch(kTripwireRva, "renderer in-line debug break");
+        return;
+    }
     p[0] = 0x90;
     std::fprintf(stderr,
                  "[rt] loader: continued through the renderer's in-line debug break at +0x%X (its branch over the "
@@ -1503,6 +1514,8 @@ static void patch_xbox_null_resource_assert(Module& m) {
             p[2] = 0xEB; p[3] = 0xD4; // jmp short 0x140CC290E
             p[4] = 0x90; p[5] = 0x90; // nop; nop
             std::fprintf(stderr, "[rt] loader: patched Xbox null-resource assert at +0x%X -> return NULL\n", kAssertRva);
+        } else {
+            say_patch_mismatch(kAssertRva, "Xbox null-resource assert");
         }
     }
 }
@@ -1532,11 +1545,22 @@ static void say_patch_off(const char* name, const char* what) {
     std::fprintf(stderr, "[rt] loader: %s is off (%s=0); the title runs unpatched there\n", what, name);
 }
 
+// A patch site whose expected bytes do not match the title on disk: the title build moved, and the patch silently
+// not applying would leave the crash it guards in place. Say so loudly, every boot, so a build move is visible in
+// the first lines of the log instead of surfacing as an unexplained crash later.
+static void say_patch_mismatch(uint32_t rva, const char* what) {
+    std::fprintf(stderr,
+                 "[rt] loader: PATCH NOT APPLIED at +0x%X (%s): expected bytes do not match; "
+                 "the title build has moved past this patch\n",
+                 rva, what);
+}
+
 // One in-line tripwire at world phase init: `cmp byte ptr [rip+...], 1; jne 0x142474606; ...; 0x142474606: int3`.
 // When capture is not active, the console build jumps to `0x2474606` (int 3).
 // If this jump was NOPed, execution fell into the uninitialized capture block and crashed at +0x24745E1.
-// We patch the jump at +0x2474528 to jump directly to +0x2474607 (`jmp +0xDA; nop`), which unlocks the
-// critical section and returns cleanly. We also safeguard +0x24745E1 and NOP the int3 at +0x2474606.
+// We retarget the jump at +0x2474528 one byte, to +0x2474607 (unlock & ret), which restores the flag gate:
+// the block runs when the flag is set, otherwise execution jumps to the unlock. We also safeguard +0x24745E1
+// and NOP the int3 at +0x2474606.
 static void patch_xbox_world_tripwire(Module& m) {
     if (!patch_switch_on("LEONIDA_WORLD_TRIPWIRE")) {
         say_patch_off("LEONIDA_WORLD_TRIPWIRE", "the renderer world-tripwire patch");
@@ -1544,26 +1568,49 @@ static void patch_xbox_world_tripwire(Module& m) {
     }
     constexpr uint32_t kJneRva = 0x2474528;
     static constexpr uint8_t kJneBytes[6] = {0x0F, 0x85, 0xD8, 0x00, 0x00, 0x00};
-    static constexpr uint8_t kJmpUnlock[6] = {0xE9, 0xDA, 0x00, 0x00, 0x00, 0x90};
+    // Retarget the conditional jump, not the branch: the cmp at +0x2474521 already gates on the capture flag
+    // (ZF=1 iff flag==1). The original target is the int3 at +0x2474606; moving it one byte to the unlock at
+    // +0x2474607 restores the gate exactly -- flag==1 falls into the block, flag!=1 jumps to unlock & ret --
+    // with no stub, no cave and no flag-address parsing, and flags/registers at block entry are identical to
+    // the original fall-through. (The draft's 19-byte flag-gated stub is semantically identical; this is the
+    // same gate in one byte.) When the flag is 0, as on a PC run with no capture service, this behaves exactly
+    // like the old unconditional jump; when it is 1, the block runs as the title wrote it, with the crashing
+    // call below still NOPed.
+    static constexpr uint8_t kJneRetarget[6] = {0x0F, 0x85, 0xD9, 0x00, 0x00, 0x00};
     if (m.size > kJneRva + sizeof(kJneBytes)) {
         uint8_t* p = m.base + kJneRva;
         if (std::memcmp(p, kJneBytes, sizeof(kJneBytes)) == 0) {
-            std::memcpy(p, kJmpUnlock, sizeof(kJmpUnlock));
+            std::memcpy(p, kJneRetarget, sizeof(kJneRetarget));
             std::fprintf(stderr,
-                         "[rt] loader: patched renderer world tripwire at +0x%X -> jmp +0x2474607 (unlock & ret)\n",
+                         "[rt] loader: patched renderer world tripwire at +0x%X -> jne +0x2474607 (flag-gated: "
+                         "capture block runs when the flag is set, else unlock & ret)\n",
                          kJneRva);
+        } else {
+            say_patch_mismatch(kJneRva, "renderer world tripwire jne");
         }
+    } else {
+        say_patch_mismatch(kJneRva, "renderer world tripwire jne");
     }
     constexpr uint32_t kCallRva = 0x24745E1;
     static constexpr uint8_t kExpectedCall[9] = {0x48, 0x8B, 0x01, 0xFF, 0x90, 0x20, 0x04, 0x00, 0x00};
+    // (1.4a, review fix) The old NOP left rax holding [rcx] (the vtable pointer) as the call's "return value"
+    // for whatever the block's tail consumes. Stub it with a defined return instead: xor eax,eax (rax = 0)
+    // plus NOP padding, same 9 bytes. 0 is the standard stub return (null/false); the block only runs when
+    // the capture flag is 1, which never happens on a PC run with no capture service, so this is a
+    // correctness net, not a live path.
+    static constexpr uint8_t kCallStub[9] = {0x31, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
     if (m.size > kCallRva + sizeof(kExpectedCall)) {
         uint8_t* p = m.base + kCallRva;
         if (std::memcmp(p, kExpectedCall, sizeof(kExpectedCall)) == 0) {
-            std::memset(p, 0x90, sizeof(kExpectedCall));
+            std::memcpy(p, kCallStub, sizeof(kCallStub));
             std::fprintf(stderr,
-                         "[rt] loader: safeguarded renderer world unmapped call at +0x%X -> NOP\n",
+                         "[rt] loader: stubbed renderer world unmapped call at +0x%X -> xor eax,eax (defined return 0)\n",
                          kCallRva);
+        } else {
+            say_patch_mismatch(kCallRva, "renderer world unmapped call");
         }
+    } else {
+        say_patch_mismatch(kCallRva, "renderer world unmapped call");
     }
     constexpr uint32_t kInt3Rva = 0x2474606;
     if (m.size > kInt3Rva + 1) {
@@ -1571,7 +1618,11 @@ static void patch_xbox_world_tripwire(Module& m) {
         if (p[0] == 0xCC) {
             p[0] = 0x90;
             std::fprintf(stderr, "[rt] loader: patched renderer int 3 at +0x%X -> NOP\n", kInt3Rva);
+        } else {
+            say_patch_mismatch(kInt3Rva, "renderer int 3");
         }
+    } else {
+        say_patch_mismatch(kInt3Rva, "renderer int 3");
     }
 }
 
@@ -1633,6 +1684,13 @@ static void patch_xbox_stream_ready_check(Module& m) {
             std::fprintf(stderr,
                          "[rt] loader: patched stream ready validation at +0x%X/+0x%X (tagged/null safe)\n",
                          kHookRva, kCave1Rva);
+        } else {
+            if (std::memcmp(pCave1, kExpectedCave1, sizeof(kExpectedCave1)) != 0)
+                say_patch_mismatch(kCave1Rva, "stream-ready check cave 1");
+            if (std::memcmp(pHook, kExpectedHook, sizeof(kExpectedHook)) != 0)
+                say_patch_mismatch(kHookRva, "stream-ready check hook");
+            if (std::memcmp(pCave2, kExpectedCave2, sizeof(kExpectedCave2)) != 0)
+                say_patch_mismatch(kCave2Rva, "stream-ready check cave 2");
         }
     }
 }
@@ -1646,6 +1704,8 @@ static void patch_xbox_stream_alloc_assert(Module& m) {
         if (p[0] == 0xCC) {
             p[0] = 0x90;
             std::fprintf(stderr, "[rt] loader: patched stream allocator int 3 at +0x%X -> NOP\n", kInt3Rva);
+        } else {
+            say_patch_mismatch(kInt3Rva, "stream allocator int 3");
         }
     }
 }
@@ -1713,6 +1773,8 @@ static void patch_xbox_stream_asset_descriptor_check(Module& m) {
             std::fprintf(stderr,
                          "[rt] loader: patched stream asset descriptor validation at +0x%X (tagged handle safe via stub at %p)\n",
                          kHookRva, static_cast<void*>(stub));
+        } else {
+            say_patch_mismatch(kHookRva, "stream asset descriptor validation");
         }
     }
 }
@@ -1736,6 +1798,10 @@ static void patch_xbox_null_virtual_call(Module& m) {
             std::fprintf(stderr,
                          "[rt] loader: patched null virtual dispatch at +0x%X -> safe null ret\n",
                          kCallRva);
+        } else {
+            // No change needed here beyond the log: the patched form returns RAX==0 on the null path by
+            // construction (test rax,rax leaves RAX 0), so the return value is already defined.
+            say_patch_mismatch(kCallRva, "null virtual dispatch");
         }
     }
 }
@@ -1745,7 +1811,8 @@ static void patch_xbox_null_virtual_call(Module& m) {
 // If an uninitialized or sentinel pointer (e.g. 0xB0B121B2AAFAB27C or 0xFFFFFFFFFFFFFFFF) reaches the tail call,
 // execution AV 0xC0000005 is raised.
 // We patch all three sites to jump to a shared stub that validates rax (0x10000 <= rax <= 0x7FFFFFFFFFFF)
-// before executing `jmp rax`; if invalid, it executes `ret` to return safely to the caller event loop.
+// before executing `jmp rax`; if invalid, it zeroes eax (a defined "no handler" return) and returns to the
+// caller event loop instead of returning the bad pointer in rax.
 static void patch_xbox_event_dispatch_tail_call(Module& m) {
     static constexpr uint32_t kSites[] = {0x4EEE70D, 0x4EEE791, 0x4EEEA8D};
     static constexpr uint8_t kExpected[17] = {
@@ -1759,7 +1826,10 @@ static void patch_xbox_event_dispatch_tail_call(Module& m) {
     };
 
     if (m.size <= kSites[2] + sizeof(kExpected)) return;
-    if (std::memcmp(m.base + kSites[0], kExpected, sizeof(kExpected)) != 0) return;
+    if (std::memcmp(m.base + kSites[0], kExpected, sizeof(kExpected)) != 0) {
+        say_patch_mismatch(kSites[0], "event dispatch tail call");
+        return;
+    }
 
     uint8_t* const stub = rt::clzero_patch::stub_page(reinterpret_cast<uint64_t>(m.base),
                                                       reinterpret_cast<uint64_t>(m.base) + m.size,
@@ -1769,7 +1839,7 @@ static void patch_xbox_event_dispatch_tail_call(Module& m) {
         return;
     }
 
-    // Construct 41-byte stub:
+    // Construct 43-byte stub:
     // 00: 48 81 C4 90 00 00 00      add rsp, 0x90
     // 07: 5B                        pop rbx
     // 08: 5F                        pop rdi
@@ -1778,12 +1848,13 @@ static void patch_xbox_event_dispatch_tail_call(Module& m) {
     // 0C: 41 5F                     pop r15
     // 0E: 49 BB FF FF FF FF FF 7F 00 00  movabs r11, 0x7fffffffffff
     // 18: 4C 39 D8                  cmp rax, r11
-    // 1B: 77 0B                     ja ret (offset 0x28)
+    // 1B: 77 0D                     ja ret (offset 0x2A)
     // 1D: 48 3D 00 00 01 00         cmp rax, 0x10000
-    // 23: 72 03                     jb ret (offset 0x28)
+    // 23: 72 05                     jb ret (offset 0x2A)
     // 25: 48 FF E0                  jmp rax
-    // 28: C3                        ret
-    static constexpr uint8_t kStubBytes[41] = {
+    // 28: 31 C0                     xor eax, eax (an invalid target returns 0, never the bad pointer)
+    // 2A: C3                        ret
+    static constexpr uint8_t kStubBytes[43] = {
         0x48, 0x81, 0xC4, 0x90, 0x00, 0x00, 0x00,
         0x5B,
         0x5F,
@@ -1792,10 +1863,11 @@ static void patch_xbox_event_dispatch_tail_call(Module& m) {
         0x41, 0x5F,
         0x49, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00,
         0x4C, 0x39, 0xD8,
-        0x77, 0x0B,
+        0x77, 0x0D,
         0x48, 0x3D, 0x00, 0x00, 0x01, 0x00,
-        0x72, 0x03,
+        0x72, 0x05,
         0x48, 0xFF, 0xE0,
+        0x31, 0xC0,
         0xC3
     };
     std::memcpy(stub, kStubBytes, sizeof(kStubBytes));
@@ -1820,6 +1892,8 @@ static void patch_xbox_event_dispatch_tail_call(Module& m) {
             std::fprintf(stderr,
                          "[rt] loader: patched event dispatch tail call at +0x%X -> safe stub at %p\n",
                          rva, static_cast<void*>(stub));
+        } else {
+            say_patch_mismatch(rva, "event dispatch tail call");
         }
     }
 }
@@ -1827,7 +1901,7 @@ static void patch_xbox_event_dispatch_tail_call(Module& m) {
 // On Scarlett, feature flag query at +0x5205220 reads [rdx + 0x1da6dc] without verifying rdx.
 // When an entity or stream slot is uninitialized or null, rdx is 0 (or sentinel -1), raising 0xC0000005.
 // We redirect +0x5205220 to a near stub that checks if rdx is a valid pointer (0x10000 <= rdx <= 0x7FFFFFFFFFFF);
-// if invalid or null, it returns cleanly (ret) without dereferencing rdx.
+// if invalid or null, it returns AL=0 (the flag is off) without dereferencing rdx.
 static void patch_xbox_feature_flag_null_check(Module& m) {
     if (!patch_switch_on("LEONIDA_FEATURE_FLAG_NULL_CHECK")) {
         say_patch_off("LEONIDA_FEATURE_FLAG_NULL_CHECK", "the feature-flag null check");
@@ -1863,12 +1937,12 @@ static void patch_xbox_feature_flag_null_check(Module& m) {
             const uint64_t hook_addr = reinterpret_cast<uint64_t>(pHook);
             const uint64_t resume_addr = reinterpret_cast<uint64_t>(m.base + kResumeRva);
 
-            // Construct 52-byte stub:
+            // Construct 54-byte stub:
             // 00: 49 BB FF FF FF FF FF 7F 00 00  movabs r11, 0x7fffffffffff
             // 0A: 4C 39 DA                       cmp rdx, r11
-            // 0D: 77 24                          ja ret (offset 0x33)
+            // 0D: 77 26                          ja ret (offset 0x35)
             // 0F: 48 81 FA 00 00 01 00           cmp rdx, 0x10000
-            // 16: 72 1B                          jb ret (offset 0x33)
+            // 16: 72 1D                          jb ret (offset 0x35)
             // 18: 41 57                          push r15
             // 1A: 41 56                          push r14
             // 1C: 41 55                          push r13
@@ -1880,15 +1954,16 @@ static void patch_xbox_feature_flag_null_check(Module& m) {
             // 24: 48 83 EC 28                    sub rsp, 0x28
             // 28: 8A 82 DC A6 1D 00              mov al, byte ptr [rdx + 0x1da6dc]
             // 2E: E9 rel32                       jmp resume (0x5205236)
-            // 33: C3                             ret
+            // 33: 31 C0                          xor eax, eax (an invalid pointer reports the flag as off)
+            // 35: C3                             ret
             const int32_t disp_resume = static_cast<int32_t>(resume_addr - (stub_addr + 0x2E + 5));
 
-            uint8_t stub_bytes[52] = {
+            uint8_t stub_bytes[54] = {
                 0x49, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00,
                 0x4C, 0x39, 0xDA,
-                0x77, 0x24,
+                0x77, 0x26,
                 0x48, 0x81, 0xFA, 0x00, 0x00, 0x01, 0x00,
-                0x72, 0x1B,
+                0x72, 0x1D,
                 0x41, 0x57,
                 0x41, 0x56,
                 0x41, 0x55,
@@ -1900,6 +1975,7 @@ static void patch_xbox_feature_flag_null_check(Module& m) {
                 0x48, 0x83, 0xEC, 0x28,
                 0x8A, 0x82, 0xDC, 0xA6, 0x1D, 0x00,
                 0xE9, 0x00, 0x00, 0x00, 0x00,
+                0x31, 0xC0,
                 0xC3
             };
             std::memcpy(stub_bytes + 0x2F, &disp_resume, sizeof(disp_resume));
@@ -1921,6 +1997,8 @@ static void patch_xbox_feature_flag_null_check(Module& m) {
             std::fprintf(stderr,
                          "[rt] loader: patched feature flag query at +0x%X (null/sentinel safe via stub at %p)\n",
                          kHookRva, static_cast<void*>(stub));
+        } else {
+            say_patch_mismatch(kHookRva, "feature flag query");
         }
     }
 }
@@ -1929,8 +2007,11 @@ static void patch_xbox_feature_flag_null_check(Module& m) {
 // from global variables (+0x68B6CB0 and +0x68B6CB4). Before world assets are hydrated, these
 // fields can contain garbage / uninitialized high values (e.g. 0xAA61D189), causing huge loops
 // (imul rdx, reg, 0xb8) that overrun the allocated table buffer and crash at +0x52716EC.
-// We redirect both sites to stubs that clamp element counts <= 10000; if out-of-bounds, the count
-// is clamped to 0, which cleanly jumps to the empty table skip path (+0x52718A7 and +0x5271857).
+// We redirect both sites to stubs that clamp element counts <= 10000. A first read above 10000 is re-read
+// (bounded spin: the writer hydrates the field while this loop runs, so it is often transient, not garbage);
+// only a persistently out-of-range count is zeroed, which cleanly jumps to the empty table skip path
+// (+0x52718A7 and +0x5271857). A count of 0 is not retried: it is indistinguishable from a legitimately
+// empty table, and the skip path is its correct handling.
 static void patch_xbox_world_init_bounds_check(Module& m) {
     if (!patch_switch_on("LEONIDA_WORLD_INIT_CLAMP")) {
         say_patch_off("LEONIDA_WORLD_INIT_CLAMP", "the world init bounds clamp");
@@ -1961,8 +2042,13 @@ static void patch_xbox_world_init_bounds_check(Module& m) {
 
     if (m.size <= kVar2Rva + 4) return;
     if (std::memcmp(m.base + kHook1Rva, kExpected1, sizeof(kExpected1)) != 0 ||
-        std::memcmp(m.base + kHook2Rva, kExpected2, sizeof(kExpected2)) != 0)
+        std::memcmp(m.base + kHook2Rva, kExpected2, sizeof(kExpected2)) != 0) {
+        if (std::memcmp(m.base + kHook1Rva, kExpected1, sizeof(kExpected1)) != 0)
+            say_patch_mismatch(kHook1Rva, "world init bounds check (count 1)");
+        if (std::memcmp(m.base + kHook2Rva, kExpected2, sizeof(kExpected2)) != 0)
+            say_patch_mismatch(kHook2Rva, "world init bounds check (count 2)");
         return;
+    }
 
     uint8_t* const stub_page = rt::clzero_patch::stub_page(reinterpret_cast<uint64_t>(m.base),
                                                           reinterpret_cast<uint64_t>(m.base) + m.size,
@@ -1981,15 +2067,26 @@ static void patch_xbox_world_init_bounds_check(Module& m) {
     const uint64_t skip1_addr = reinterpret_cast<uint64_t>(m.base + kSkip1Rva);
     const uint64_t var1_addr = reinterpret_cast<uint64_t>(m.base + kVar1Rva);
 
-    const int32_t disp_resume1 = static_cast<int32_t>(resume1_addr - (stub1_addr + 0x23 + 5));
-    const int32_t disp_skip1 = static_cast<int32_t>(skip1_addr - (stub1_addr + 0x28 + 5));
+    const int32_t disp_resume1 = static_cast<int32_t>(resume1_addr - (stub1_addr + 0x31 + 5));
+    const int32_t disp_skip1 = static_cast<int32_t>(skip1_addr - (stub1_addr + 0x36 + 5));
 
-    uint8_t stub1_bytes[45] = {
+    // 59 bytes. The count is re-read up to 10000 times (pause between reads) before it is judged garbage: the
+    // writer hydrates the field while this loop runs, so a first read above 10000 is often transient, not
+    // garbage. Only a persistently out-of-range count is zeroed. rcx is the retry budget (push/pop, so the
+    // caller's rcx survives); r11 still holds the variable's address; rax, xmm0 and the flags at the exits are
+    // exactly as the original sequence leaves them (the test below sets the flags for the je).
+    uint8_t stub1_bytes[59] = {
         0x49, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, // movabs r11, var1_addr
+        0x51,                               // push rcx
+        0xB9, 0x10, 0x27, 0x00, 0x00,       // mov ecx, 10000
         0x45, 0x8B, 0x03,                   // mov r8d, dword ptr [r11]
         0x41, 0x81, 0xF8, 0x10, 0x27, 0x00, 0x00, // cmp r8d, 10000
-        0x76, 0x03,                         // jbe +3 (r8_ok)
+        0x76, 0x0A,                         // jbe +10 (r8_ok: pop rcx)
+        0xF3, 0x90,                         // pause
+        0x83, 0xE9, 0x01,                   // sub ecx, 1
+        0x75, 0xED,                         // jne -19 (re-read)
         0x45, 0x31, 0xC0,                   // xor r8d, r8d
+        0x59,                               // pop rcx
         0xC4, 0xE1, 0xFA, 0x2A, 0xC0,       // vcvtsi2ss xmm0, xmm0, rax
         0x4D, 0x85, 0xC0,                   // test r8, r8
         0x74, 0x05,                         // je jmp_skip
@@ -1997,8 +2094,8 @@ static void patch_xbox_world_init_bounds_check(Module& m) {
         0xE9, 0, 0, 0, 0                    // jmp skip1
     };
     std::memcpy(stub1_bytes + 2, &var1_addr, sizeof(var1_addr));
-    std::memcpy(stub1_bytes + 0x24, &disp_resume1, sizeof(disp_resume1));
-    std::memcpy(stub1_bytes + 0x29, &disp_skip1, sizeof(disp_skip1));
+    std::memcpy(stub1_bytes + 0x32, &disp_resume1, sizeof(disp_resume1));
+    std::memcpy(stub1_bytes + 0x37, &disp_skip1, sizeof(disp_skip1));
     std::memcpy(stub1, stub1_bytes, sizeof(stub1_bytes));
 
     const uint64_t stub2_addr = reinterpret_cast<uint64_t>(stub2);
@@ -2007,23 +2104,30 @@ static void patch_xbox_world_init_bounds_check(Module& m) {
     const uint64_t skip2_addr = reinterpret_cast<uint64_t>(m.base + kSkip2Rva);
     const uint64_t var2_addr = reinterpret_cast<uint64_t>(m.base + kVar2Rva);
 
-    const int32_t disp_resume2 = static_cast<int32_t>(resume2_addr - (stub2_addr + 0x1E + 5));
-    const int32_t disp_skip2 = static_cast<int32_t>(skip2_addr - (stub2_addr + 0x23 + 5));
+    const int32_t disp_resume2 = static_cast<int32_t>(resume2_addr - (stub2_addr + 0x2C + 5));
+    const int32_t disp_skip2 = static_cast<int32_t>(skip2_addr - (stub2_addr + 0x31 + 5));
 
-    uint8_t stub2_bytes[40] = {
+    // 54 bytes; same bounded retry as stub1 (see above), for the second count.
+    uint8_t stub2_bytes[54] = {
         0x49, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, // movabs r11, var2_addr
+        0x51,                               // push rcx
+        0xB9, 0x10, 0x27, 0x00, 0x00,       // mov ecx, 10000
         0x45, 0x8B, 0x13,                   // mov r10d, dword ptr [r11]
         0x41, 0x81, 0xFA, 0x10, 0x27, 0x00, 0x00, // cmp r10d, 10000
-        0x76, 0x03,                         // jbe +3 (r10_ok)
+        0x76, 0x0A,                         // jbe +10 (r10_ok: pop rcx)
+        0xF3, 0x90,                         // pause
+        0x83, 0xE9, 0x01,                   // sub ecx, 1
+        0x75, 0xED,                         // jne -19 (re-read)
         0x45, 0x31, 0xD2,                   // xor r10d, r10d
+        0x59,                               // pop rcx
         0x4D, 0x85, 0xD2,                   // test r10, r10
         0x74, 0x05,                         // je jmp_skip
         0xE9, 0, 0, 0, 0,                   // jmp resume2
         0xE9, 0, 0, 0, 0                    // jmp skip2
     };
     std::memcpy(stub2_bytes + 2, &var2_addr, sizeof(var2_addr));
-    std::memcpy(stub2_bytes + 0x1F, &disp_resume2, sizeof(disp_resume2));
-    std::memcpy(stub2_bytes + 0x24, &disp_skip2, sizeof(disp_skip2));
+    std::memcpy(stub2_bytes + 0x2D, &disp_resume2, sizeof(disp_resume2));
+    std::memcpy(stub2_bytes + 0x32, &disp_skip2, sizeof(disp_skip2));
     std::memcpy(stub2, stub2_bytes, sizeof(stub2_bytes));
 
     DWORD old_prot = 0;
@@ -2087,7 +2191,10 @@ static void patch_xbox_subsystem_status_query(Module& m) {
 
     if (m.size <= kHookRva + 32) return;
     uint8_t* const pHook = m.base + kHookRva;
-    if (std::memcmp(pHook, kExpectedHook, sizeof(kExpectedHook)) != 0) return;
+    if (std::memcmp(pHook, kExpectedHook, sizeof(kExpectedHook)) != 0) {
+        say_patch_mismatch(kHookRva, "subsystem status query");
+        return;
+    }
 
     // Overwrite 27 code bytes + 5 CC padding bytes (total 32 bytes) in-place:
     //   sub rsp, 0x28
@@ -2148,7 +2255,10 @@ static void patch_xbox_lazy_com_dispatch(Module& m) {
 
     if (m.size <= kHookRva + sizeof(kExpected)) return;
     uint8_t* const pHook = m.base + kHookRva;
-    if (std::memcmp(pHook, kExpected, sizeof(kExpected)) != 0) return;
+    if (std::memcmp(pHook, kExpected, sizeof(kExpected)) != 0) {
+        say_patch_mismatch(kHookRva, "lazy COM dispatch");
+        return;
+    }
 
     uint8_t* const stub = rt::clzero_patch::stub_page(reinterpret_cast<uint64_t>(m.base),
                                                       reinterpret_cast<uint64_t>(m.base) + m.size,
@@ -2246,7 +2356,10 @@ static void patch_xbox_user_validation(Module& m) {
 
     if (m.size <= kHookRva + sizeof(kExpected)) return;
     uint8_t* const pHook = m.base + kHookRva;
-    if (std::memcmp(pHook, kExpected, sizeof(kExpected)) != 0) return;
+    if (std::memcmp(pHook, kExpected, sizeof(kExpected)) != 0) {
+        say_patch_mismatch(kHookRva, "user validation");
+        return;
+    }
 
     // mov al, 1; ret; + 21 NOPs
     uint8_t patch[24] = {

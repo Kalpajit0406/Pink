@@ -231,7 +231,10 @@ if ($Shaders) {
 $defaults = [ordered]@{
     LEONIDA_D3D12                     = "vulkan"
     LEONIDA_DEVICE_TYPE               = "6"            # Series S identity; the runtime answers the ConsoleMode registry read with it
-    LEONIDA_ARENA_MB                  = "4080"
+    LEONIDA_ARENA_MB                  = "1024"         # 4080 starved the title's own windows: the arena held
+                                                         # every default-heap buffer, descriptor heap and shader
+                                                         # program at 78% of the 5,233 MB effective VRAM budget;
+                                                         # 1024 leaves the room for title windows and console heaps
     LEONIDA_PIPELINE_CACHE_BYTES      = "4294967296"
     LEONIDA_STARTUP_CACHE_CHECKPOINTS = "1"
     LEONIDA_PIPELINE_CACHE_DIR        = $(if ($env:LEONIDA_PIPELINE_CACHE_DIR) { $env:LEONIDA_PIPELINE_CACHE_DIR } else { (Join-Path (Split-Path -Parent $OutDir) "pipeline-cache") })
@@ -239,6 +242,9 @@ $defaults = [ordered]@{
     # LEONIDA_GAME_STATE_RVA and LEONIDA_SESSION_STATE_RVA name them; see below.
     LEONIDA_PEEK_SECONDS              = "5"
     LEONIDA_DEVICE_FAULT              = "1"            # device-loss report (VK_EXT_device_fault, checkpoints)
+    LEONIDA_HANG_EXIT_S               = "120"          # a GPU hang (work pending, nothing retired for 120 s) ends
+                                                         # the process with exit 0x47 instead of sitting to the
+                                                         # run's time limit (src/vulkan_backend.h)
     LEONIDA_CAPTURE_EVERY             = "120"
     LEONIDA_CAPTURE_LIMIT             = "150"
     DISABLE_RTSS_LAYER                = "1"            # third-party Vulkan overlay layers off
@@ -248,12 +254,13 @@ $defaults = [ordered]@{
     LEONIDA_COMPUTE_WARMUP            = "0"
     LEONIDA_COMPUTE_WARMUP_LIVE_MAX_BYTES = "65536"
     LEONIDA_STUB_PIPELINES            = "1"
-    LEONIDA_COMPILE_GATE              = "0"
+    LEONIDA_COMPILE_GATE              = "auto"   # 0=off, 1=on, auto=on with a 5 s submit-wait cap (vulkan_device_fault.h)
     LEONIDA_SHADOW_GPU                = "1"
     LEONIDA_SHADOW_JOIN               = "1"
     LEONIDA_SHADOW_ALIAS_MS           = "5000"
     LEONIDA_ASYNC_PIPELINES           = "1"
-    LEONIDA_ASYNC_GRAPHICS            = "0"
+    LEONIDA_ASYNC_GRAPHICS            = "1"            # restored: 0 moved sync pipeline builds onto the frame path
+                                                         # (5 fps measured); the per-frame wait budget caps it (1.5)
     LEONIDA_COMPUTE_COMPILE_WORKERS   = "4"
     LEONIDA_GRAPHICS_COMPILE_WORKERS  = "8"
     LEONIDA_MAX_WIDTH                 = "1280"
@@ -261,6 +268,11 @@ $defaults = [ordered]@{
     LEONIDA_MIN_WIDTH                 = "1280"
     LEONIDA_MIN_HEIGHT                = "720"
     LEONIDA_FSR                       = "1"
+    LEONIDA_PRESENT_NO_TEAR           = "1"            # FIFO-only swapchain: a late frame waits for the vblank
+                                                         # instead of tearing (ImmediateThresholdPercent then does
+                                                         # nothing); tearing was by design for late frames
+    LEONIDA_FRAME_PACING              = "1"            # device slots 78-81 answer from the device's own
+                                                         # presentation pacer instead of the token counter
     LEONIDA_TITLE_MEMORY_MB           = "6144"
     LEONIDA_MAX_VRAM_MB               = "6144"
     LEONIDA_MAX_HOST_RAM_MB           = "16384"
@@ -276,7 +288,7 @@ $defaults = [ordered]@{
     LEONIDA_TITLE_EVERY_BUDGET_US     = "1500"
     LEONIDA_UPLOAD_SYSMEM             = "1"
     LEONIDA_TITLE_FILL_ASYNC          = "1"
-    LEONIDA_GEOMETRY_ASYNC            = "0"
+    LEONIDA_GEOMETRY_ASYNC            = "1"            # restored with the async geometry worker (1.5)
     LEONIDA_GEOMETRY_HOST             = "1"
     LEONIDA_TITLE_WINDOWS_MB          = "256"
     LEONIDA_GATE_PAUSE_CAP_MS         = "250"

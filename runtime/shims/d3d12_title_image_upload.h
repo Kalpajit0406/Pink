@@ -3,6 +3,7 @@
 #include "xg_xs_layout.h"
 #include "../src/vulkan_backend.h"
 #include "../src/sotm_accounting.h"
+#include <chrono>
 
 namespace rt::d3d12 {
 
@@ -110,7 +111,45 @@ public:
             if ((r = vk.vkEndCommandBuffer(slot.command)) != VK_SUCCESS) return r;
             return submit(d, slot);
         });
+        // (2.8) Record the upload, so evict_idle() can tell how long the ring has been idle.
+        if (result == VK_SUCCESS)
+            last_write_ms_ = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
         return result == VK_SUCCESS;
+    }
+
+    // (2.8) Free the ring's slot buffers when the ring has been idle, so the device memory returns to the
+    // driver. A slot's buffer is sized to the largest upload it served, so a burst of large textures leaves
+    // the ring holding that much device memory indefinitely; after 120 s with no upload (and the caller only
+    // calls this under memory pressure) the buffers are worth more freed than kept. prepare() re-creates a
+    // freed buffer on the next write, after waiting for the slot's last transfer, so this only costs a
+    // re-allocation when streaming resumes. Returns the bytes freed. Called under title_upload_mutex, like
+    // write(); the wait inside is the same no-lock timeline wait as wait_pending.
+    template<class Device>
+    std::uint64_t evict_idle(Device& d, std::uint64_t now_ms, std::uint64_t idle_ms) {
+        if (last_write_ms_ == 0 || now_ms < last_write_ms_ + idle_ms) return 0;
+        std::uint64_t freed = 0;
+        for (auto& slot : slots_) {
+            if (!slot.buffer) continue;
+            if (!wait_slot(d, slot)) continue;  // transfer still in flight: do not free it
+            freed += slot.capacity;
+            release_buffer(d, slot);
+        }
+        return freed;
+    }
+
+    std::uint64_t last_write_ms() const { return last_write_ms_; }
+
+    // Wait-until-mapped (2.4): wait on the CPU for the transfers currently in flight, so a caller that promises
+    // readiness (MakeResident's return, EnqueueMakeResident's fence) does not signal before the uploads have
+    // landed. Bounded by the ring: at most kSlots transfers, each already submitted, and the GPU progresses
+    // independently of any runtime lock, so this cannot deadlock on one. A no-op when nothing was ever uploaded
+    // (ready_ is null). This is deliberately NOT done per fill: a CPU wait at every fill cost a title thread
+    // 68-88% (speed-26); it is done only at the residency gate, where the title is explicitly asking whether
+    // the objects are ready to use.
+    template<class Device>
+    void wait_pending(Device& d) {
+        wait_all(d);
     }
 
 private:
@@ -125,6 +164,12 @@ private:
     };
 
     // Waits (outside every lock but the registry's) until the slot's last transfer has completed.
+    // Bounded (2.4/2.8 review): a transfer normally completes in milliseconds; a 30 s wait means the GPU is
+    // stalled-but-not-lost, and an unbounded vkWaitSemaphores would hang MakeResident, the handoff, and the
+    // staging eviction (all of which hold title_texture_mutex) until the 120 s watchdog fires. On timeout the
+    // slot stays in flight (evict_idle skips it, prepare() fails the write, wait_pending logs and returns
+    // without the residency promise) — a loud, safe failure instead of a hang.
+    static constexpr std::uint64_t kWaitTimeoutNs = 30ull * 1000ull * 1000ull * 1000ull;  // 30 s
     template<class Device>
     bool wait_slot(Device& d, Slot& slot) {
         if (!slot.value || !ready_) return true;
@@ -139,7 +184,14 @@ private:
         done.semaphoreCount = 1;
         done.pSemaphores = &ready_;
         done.pValues = &slot.value;
-        if (vk.vkWaitSemaphores(d.info.device, &done, UINT64_MAX) != VK_SUCCESS) return false;
+        const VkResult waited = vk.vkWaitSemaphores(d.info.device, &done, kWaitTimeoutNs);
+        if (waited != VK_SUCCESS) {
+            std::fprintf(stderr,
+                         "[rt] title upload: transfer wait timed out after 30 s (VkResult %d, slot value %llu); "
+                         "GPU stalled-but-not-lost, leaving the slot in flight\\n",
+                         static_cast<int>(waited), static_cast<unsigned long long>(slot.value));
+            return false;
+        }
         slot.value = 0;
         return true;
     }
@@ -256,6 +308,9 @@ private:
     VkCommandPool pool_{};
     VkSemaphore ready_{};
     std::uint64_t value_ = 0;
+    // (2.8) ms since the steady clock's epoch (matching the Device's steady_now_ms()) of the last successful
+    // write; 0 means no upload yet. Updated by write(); read by evict_idle().
+    std::uint64_t last_write_ms_ = 0;
     std::vector<VkQueue> consumers_;
     std::vector<VkBufferImageCopy> regions_;
 };

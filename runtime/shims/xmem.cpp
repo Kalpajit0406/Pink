@@ -42,6 +42,7 @@
 #include "shims.h"
 #include "startup_trace.h"
 #include "xmem.h"
+#include "../src/fault_worker.h"
 #include "placed_image_map_note.h"
 #include "../src/dstorage_trace.h"
 #include "../src/gpu_label_memory.h"
@@ -1465,13 +1466,15 @@ void write_refusal_now(const FaultNote& n) {
 
 // `seen` is the page as the handler's decision saw it (its last query of `accessed`), not as it is once the handler is
 // done with it: after a plant, or another thread's map, that would say why a different fault was left alone.
+// (2.7) Every refusal is written out immediately with the VirtualQuery state, even past the note cap below: a
+// refused fault is usually the last thing the title does, so the note must name the gate that refused it -- the
+// first-100 cap would hide the one that crashes the process. The stored notes stay capped (the slots are
+// finite); the drain skips notes already written out, so nothing is printed twice.
 void note_fault(FaultKind kind, uintptr_t accessed, ULONG_PTR access, PageCommit result, FaultWhere where,
                 const MEMORY_BASIC_INFORMATION& seen) {
-    if (g_fault_kind_counts[kind].fetch_add(1, std::memory_order_relaxed) >= kFaultNoteCaps[kind]) return;
-    const uint32_t slot = g_fault_notes_taken.fetch_add(1, std::memory_order_relaxed);
-    if (slot >= kFaultNoteSlots) return;
+    const uint64_t count = g_fault_kind_counts[kind].fetch_add(1, std::memory_order_relaxed);
     const MEMORY_BASIC_INFORMATION& q = seen;
-    FaultNote& n = g_fault_notes[slot];
+    FaultNote n{};
     n.accessed = accessed;
     n.kind = kind;
     n.access = static_cast<uint32_t>(access);
@@ -1485,6 +1488,10 @@ void note_fault(FaultKind kind, uintptr_t accessed, ULONG_PTR access, PageCommit
     n.region_end = reinterpret_cast<uintptr_t>(q.BaseAddress) + q.RegionSize;
     n.written = kind == kRefused && where != kNoReservation;
     if (n.written) write_refusal_now(n);
+    if (count >= kFaultNoteCaps[kind]) return;
+    const uint32_t slot = g_fault_notes_taken.fetch_add(1, std::memory_order_relaxed);
+    if (slot >= kFaultNoteSlots) return;
+    g_fault_notes[slot] = n;
     g_fault_note_ready[slot].store(true, std::memory_order_release);
 }
 
@@ -1498,9 +1505,12 @@ void drain_fault_notes() {
     const std::lock_guard lock(mutex);
     if (const uint64_t refused = g_fault_kind_counts[kRefused].load(std::memory_order_relaxed);
         refused >= g_refused_report_at.load(std::memory_order_relaxed)) {
+        // (2.7) Every refusal is written out by the handler at the fault, so the count below is not "the rest
+        // only counted": the stored notes (the first 100) are the ones this drain prints, and the refusals past
+        // them were already printed at the fault with the same state.
         std::fprintf(stderr,
-                     "[rt] xmem: %llu faults left to the title so far; the first %u are noted below, the rest only "
-                     "counted\n",
+                     "[rt] xmem: %llu faults left to the title so far; the first %u are noted below, the rest were "
+                     "written out at the fault\n",
                      static_cast<unsigned long long>(refused), kFaultNoteCaps[kRefused]);
         g_refused_report_at.store(refused * 2, std::memory_order_relaxed);
     }
@@ -1652,7 +1662,7 @@ LONG CALLBACK physical_page_fault(EXCEPTION_POINTERS* info) {
     MEMORY_BASIC_INFORMATION seen{};  // the page as the decision saw it
     char read_note[1024];
     DWORD read_note_size = 0;
-    bool plant_read = false, promote = false, from_title = false;
+    bool plant_read = false, promote = false, from_title = false, from_worker = false;
     bool queried = false;
     const uintptr_t page64 = accessed & ~(leonida::sotm::kPageSize - 1);
     const bool sotm_device_only = leonida::sotm::page_table().is_device_only(page64);
@@ -1679,6 +1689,13 @@ LONG CALLBACK physical_page_fault(EXCEPTION_POINTERS* info) {
                 queried = VirtualQuery(reinterpret_cast<const void*>(accessed), &seen, sizeof(seen)) != 0;
             const auto pc = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
             uintptr_t caller = 0;
+            // (2.7) A fault from a runtime worker thread doing title-memory work (DStorage/BCPack, the title
+            // texture fillers) is the title's work too, even though it runs runtime code: title_code() does
+            // not recognise it. from_worker widens title_page below so the handler commits a title section
+            // page for a worker's write instead of refusing it. It deliberately does NOT set plant_read: a
+            // worker read of an unmapped page must fail cleanly (its guarded copy retries) rather than be
+            // handed a zero page as if that were the data.
+            from_worker = leonida::is_title_memory_worker();
             from_title = access == 0 && result == PageCommit::not_ours &&
                          (title_code(pc) || (safe_read_caller(info ? info->ContextRecord : nullptr, caller) && title_code(caller)));
             if (from_title) {
@@ -1694,7 +1711,7 @@ LONG CALLBACK physical_page_fault(EXCEPTION_POINTERS* info) {
         DWORD written;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), read_note, read_note_size, &written, nullptr);
     }
-    const bool title_page = where != kNoReservation || (from_title && seen.State == MEM_RESERVE);
+    const bool title_page = where != kNoReservation || ((from_title || from_worker) && seen.State == MEM_RESERVE);
     // A write into memory that is only reserved: never a routine fault (a guard is committed), so noted below.
     const bool reserved_write = queried && access == 1 && seen.State == MEM_RESERVE;
     bool answered = commit_answers(result, protect, access);
@@ -1716,6 +1733,23 @@ LONG CALLBACK physical_page_fault(EXCEPTION_POINTERS* info) {
                     leonida::sotm::page_table().recommit_on_fault(page64, access == 0);
                     committed = true;
                     answered = true;
+                    // (2.7) Name it: this page was decommitted (the GPU owns the only good copy) and is now
+                    // recommitted as zeros. A read fault leaves it EvictedRestreamable with its provenance
+                    // kept, so it can be restreamed; a write fault leaves it BothDirty for the faulting write
+                    // to fill. Until the restream exists, a read here returns zeros -- loud, so the next crash
+                    // log shows which page it was. Fires at most once per page per decommit: after a read
+                    // fault the page is ColdShared and the handoff never decommits it again.
+                    char device_note[256];
+                    char* d = append_text(device_note, "[rt] xmem: DeviceOnly page ");
+                    d = append_number(d, page64, true);
+                    d = append_text(d, access == 0 ? " recommitted as zeros on a read fault (EvictedRestreamable, "
+                                                      "provenance kept, needs a restream)"
+                                                    : " recommitted on a write fault (BothDirty, the faulting "
+                                                      "write fills it)");
+                    *d++ = '\n';
+                    DWORD dwritten = 0;
+                    WriteFile(GetStdHandle(STD_ERROR_HANDLE), device_note, static_cast<DWORD>(d - device_note),
+                              &dwritten, nullptr);
                 }
             } else if (queried && committed_meanwhile(seen, access, accessed)) {
                 answered = true;

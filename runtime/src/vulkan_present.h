@@ -175,9 +175,9 @@ public:
         }
         // LEONIDA_CAPTURE=<dir>: besides presenting, copy the swapchain image to host memory and write it out as a
         // binary PPM, every LEONIDA_CAPTURE_EVERY presented frames (default 30), at most LEONIDA_CAPTURE_LIMIT of
-        // them (default 24). Off unless the variable is set; a capture that cannot be made shows nothing and is
-        // reported here instead of failing the presenter.
-        if (const char* dir = std::getenv("LEONIDA_CAPTURE"); dir && *dir) {
+        // them (default 24). Off unless the variable is set to a directory; "0" (or empty) means off, the same
+        // convention LEONIDA_CAPTURE_SOURCE uses below -- a bare "0" used to be read as a directory named "0".
+        if (const char* dir = std::getenv("LEONIDA_CAPTURE"); dir && *dir && *dir != '0') {
             capture_dir_ = dir;
             // Create the folder: a capture run names its own output folder and should not have to make it first.
             std::error_code created;

@@ -77,7 +77,7 @@ from replace_retry import replace as replace_retry  # noqa: E402
 from stale_build import newer_sources  # noqa: E402
 
 VERSIONS = os.path.join(ROOT, "game")
-STAGES = ["check", "shaders", "shaderpack", "warm", "patches", "memprofile", "costs", "texpack", "assets", "runtime", "pipelines"]
+STAGES = ["check", "shaders", "shaderpack", "warm", "patches", "memprofile", "texpack", "assets", "runtime", "pipelines"]
 WINDOWS_ONLY = ("runtime",)   # off Windows: the clang-cl + xwin cross-build, or --runtime-build
 CROSS_TOOLS = ("clang-cl", "lld-link", "llvm-lib", "llvm-rc", "llvm-mt")
 CROSS_VARS = {"C_COMPILER": "clang-cl", "CXX_COMPILER": "clang-cl", "LINKER": "lld-link", "AR": "llvm-lib",
@@ -3005,15 +3005,6 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
         bm = build_manifest.BuildManifest(os.path.join(out, "build_manifest.json"))
         bm.record_stage("memprofile", {"count": count}, [out_bin], time.time() - t_start)
 
-    def fn_costs():
-        import pass_costs
-        import build_manifest
-        t_start = time.time()
-        out_json = os.path.join(out, "passes.json")
-        pass_costs.generate_passes_catalogue(None, out_json, verbose=True)
-        bm = build_manifest.BuildManifest(os.path.join(out, "build_manifest.json"))
-        bm.record_stage("costs", {}, [out_json], time.time() - t_start)
-
     def fn_assets():
         assets(game, work, wav, jobs, dump_jobs=dump_jobs)
 
@@ -3029,7 +3020,6 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
         "warm": fn_warm,
         "patches": fn_patches,
         "memprofile": fn_memprofile,
-        "costs": fn_costs,
         "assets": fn_assets,
         "runtime": fn_runtime,
         "pipelines": fn_pipelines,
@@ -3097,8 +3087,6 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
             futures["patches"] = ex.submit(_invoke_stage, "patches", fn_patches)
         if "memprofile" in stages:
             futures["memprofile"] = ex.submit(_invoke_stage, "memprofile", fn_memprofile)
-        if "costs" in stages:
-            futures["costs"] = ex.submit(_invoke_stage, "costs", fn_costs)
 
         if "shaderpack" in stages:
             shaders_ok = wait("shaders") if "shaders" in futures else True

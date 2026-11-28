@@ -139,6 +139,10 @@ public:
         }
     }
 
+    // (2.7) Only a page whose upload is recorded may be decommitted. HostOnly has never been uploaded (or its
+    // upload is still in flight) and BothDirty holds CPU writes the GPU has not seen: decommitting either loses
+    // the only copy. BothClean is the only state whose data the GPU already holds, so it is the only one the
+    // handoff may drop. mark_gpu_upload is the transition that records an upload (called by the fill path).
     bool can_decommit(uintptr_t aligned_begin, uintptr_t aligned_end) const {
         if (aligned_end <= aligned_begin) return false;
         for (uintptr_t p = aligned_begin; p < aligned_end; p += kPageSize) {
@@ -148,8 +152,7 @@ public:
             if (!leaf) return false;
             const PageEntry& entry = leaf->entries[leaf_idx];
             if (entry.tag != page_tag(p) || entry.cls == AllocClass::ColdShared ||
-                entry.state == PageState::DeviceOnly || entry.state == PageState::EvictedRestreamable ||
-                entry.provIndex == kInvalidIndex) {
+                entry.state != PageState::BothClean || entry.provIndex == kInvalidIndex) {
                 return false;
             }
         }
@@ -174,17 +177,25 @@ public:
         return entry.tag == page_tag(addr) && entry.state == PageState::DeviceOnly;
     }
 
-    bool recommit_on_fault(uintptr_t addr, bool pin_permanently = false) {
+    // (2.7) A fault into a decommitted DeviceOnly page. The host copy is gone, so the page must NOT be
+    // recommitted as if it held data: a read fault leaves it EvictedRestreamable (neither tier holds it; the
+    // provenance below can rebuild it), a write fault leaves it BothDirty (the faulting write is about to fill
+    // it, so it needs a re-upload). The provenance is PRESERVED in both cases: invalidating it, as before, made
+    // the page unrestreamable (the recommit was zeros and nothing could ever rebuild the real bytes). A full
+    // on-fault restream (re-reading the package in the handler) does not exist yet; preserving the provenance
+    // and naming the state honestly is what makes it possible, and the fault handler logs the recommit so the
+    // next crash log names the page. A read fault pins the page (faultCount 3 -> ColdShared) so the handoff
+    // never decommits it again: a page the CPU reads is not a GPU-only page.
+    bool recommit_on_fault(uintptr_t addr, bool is_read = false) {
         PageEntry* entry = get_page(addr);
         if (!entry || entry->tag != page_tag(addr) || entry->state != PageState::DeviceOnly) return false;
-        if (pin_permanently) {
+        if (is_read) {
             entry->faultCount = 3;
         } else if (entry->faultCount < 0xFFFFu) {
             ++entry->faultCount;
         }
         if (entry->faultCount >= 3) entry->cls = AllocClass::ColdShared;
-        entry->state = PageState::BothDirty;
-        entry->provIndex = kInvalidIndex;
+        entry->state = is_read ? PageState::EvictedRestreamable : PageState::BothDirty;
         return true;
     }
 
@@ -221,8 +232,15 @@ public:
             PageEntry* entry = get_or_create_page(p);
             if (entry) {
                 entry->tag = page_tag(p);
-                entry->faultCount = 0;
-                entry->cls = AllocClass::UploadOnce;
+                // (2.7) A DStorage re-stream must not defeat the ColdShared hysteresis. A page that faulted its
+                // way to ColdShared (the CPU reads it; the handoff must never decommit it again) stays
+                // ColdShared when it is re-streamed, and its fault history is kept: resetting faultCount to 0
+                // and the class to UploadOnce let the same page decommit, fault, re-stream, and decommit again
+                // in a loop. A fresh page still classifies as UploadOnce.
+                if (entry->cls != AllocClass::ColdShared) {
+                    entry->faultCount = 0;
+                    entry->cls = AllocClass::UploadOnce;
+                }
                 entry->provIndex = idx;
             }
         }

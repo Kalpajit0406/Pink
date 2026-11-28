@@ -158,6 +158,10 @@ struct Stream {
     uint32_t pending = 0;  // results queued and not dequeued
 #if defined(LEONIDA_HAVE_OPUS_DECODER)
     LeonidaOpusDecoder* decoder = nullptr;
+    // (4.2) Reused decode scratch: fill() used to allocate a fresh vector (kMaxFrames * channels floats,
+    // ~45 KiB stereo) on every packet, a heap allocation on the title's audio thread. The scratch is sized
+    // once and reused; fill() runs under the connection mutex, so no two fills share it.
+    std::vector<float> pcm;
 #endif
 };
 
@@ -234,7 +238,8 @@ void fill(Connection& connection, Stream& stream, const ProcessCommand& c, Resul
             r.error = kInvalidStream;
             return;
         }
-        std::vector<float> pcm;
+        // (4.2) Reuse the stream's scratch instead of allocating per packet (see Stream::pcm).
+        std::vector<float>& pcm = stream.pcm;
         try {
             pcm.resize(size_t(kMaxFrames) * channels);
         } catch (...) {

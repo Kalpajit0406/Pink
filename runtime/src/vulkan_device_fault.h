@@ -430,6 +430,21 @@ public:
         return on;
     }
 
+    // "auto" (LEONIDA_COMPILE_GATE=auto): the gate is on, but a submit waits at most kCompileGateAutoWaitCapMs
+    // for a create to leave the driver, then proceeds (see enter_submit). The gate exists because a submit that
+    // entered the driver during a long create returned VK_ERROR_DEVICE_LOST (NVIDIA 630.20); the cap exists because
+    // a multi-minute compute build would otherwise stall the frame indefinitely -- measured in a native boot, one
+    // run's submissions waited 140 s at the gate behind warm-up builds (d3d12_vulkan_device.cpp,
+    // warmup_waits_for_quiet). Past the cap the submit takes the device-loss risk instead of a guaranteed hang.
+    static bool compile_gate_auto() {
+        static const bool auto_mode = [] {
+            const char* value = std::getenv("LEONIDA_COMPILE_GATE");
+            return value && !std::strcmp(value, "auto");
+        }();
+        return auto_mode;
+    }
+    static constexpr std::int64_t kCompileGateAutoWaitCapMs = 5000;
+
     // The thread waiting in enter_submit for creates to leave the driver, or 0.
     std::uint32_t gate_waiter() const { return gate_waiter_.load(std::memory_order_relaxed); }
 
@@ -479,6 +494,10 @@ public:
         std::int64_t next_note = 2000;
         while (!gate_changed_.wait_for(lock, std::chrono::milliseconds(250), [&] { return compiles_ == 0; })) {
             const std::int64_t waited = diagnostic_ms() - start;
+            if (compile_gate_auto() && waited >= kCompileGateAutoWaitCapMs) {
+                note_gate_wait("auto: waited past the cap, proceeding without the gate", what, waited);
+                break;
+            }
             if (waited < next_note) continue;
             next_note = waited + 5000;
             note_gate_wait("has waited", what, waited);
