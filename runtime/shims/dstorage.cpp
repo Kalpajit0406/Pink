@@ -46,6 +46,7 @@
 #include "../src/sotm_page_table.h"
 #include "startup_trace.h"
 #include "xmem.h"
+#include "../src/fault_worker.h"
 #include "shims.h"
 
 using namespace dsx;
@@ -996,6 +997,10 @@ private:
     }
 
     static void CALLBACK prepare_in_background(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+        // (2.7) This threadpool thread decompresses and writes into title memory: the fault handler treats its
+        // faults on title pages as the title's own. Thread-local and sticky on a pooled thread (see
+        // fault_worker.h); that only matters if the thread later faults on a title page.
+        leonida::set_title_memory_worker();
         auto& q = *static_cast<Queue*>(context);
         q.set_pending(+1);
         auto& job = *q.helper_job_;
@@ -1005,6 +1010,9 @@ private:
     }
 
     void run() {
+        // (2.7) The queue worker writes decompressed data into title memory: the fault handler treats its
+        // faults on title pages as the title's own.
+        leonida::set_title_memory_worker();
         for (;;) {
             Entry head, next;
             leonida::dstorage::StagingPool::Lease reservation(leonida::dstorage::staging_pool());

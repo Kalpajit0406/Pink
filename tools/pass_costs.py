@@ -2,6 +2,12 @@
 Analyzes GPU timestamp queries from recorded replays to catalog per-pass costs in passes.json.
 Configures targeted low/medium quality presets to achieve smooth framerates on laptop hardware.
 Section 8 of OFFLINE_PIPELINE_SPEC.md.
+
+NOTE (3.3): passes.json is a standalone analysis output, not a runtime input. The runtime has no JSON
+parser and no consumer for it, so make_game.py no longer packages it (the "costs" stage was removed).
+Wiring it into the runtime is the OFFLINE_PIPELINE_SPEC.md C-06/C-07 quality-preset mechanism, future work.
+The presets below name the runtime's actual upscaler (FSR 4 via the FidelityFX DLL); DLSS and FSR 2 do not
+exist in this runtime, so the old dlss_*/fsr2_* values were wrong.
 """
 from __future__ import annotations
 
@@ -16,8 +22,8 @@ DEFAULT_PRESET_LOW = {
     "name": "Preset Low (6GB VRAM / RTX 3050 Optimized)",
     "internal_resolution": "960x540",
     "target_resolution": "1920x1080",
-    "upscaler": "dlss_performance",
-    "upscaler_fallback": "fsr2_performance",
+    "upscaler": "fsr4_performance",
+    "upscaler_fallback": "native",  # no second upscaler in this runtime (no DLSS, no FSR 2/3): native rendering
     "volumetrics_quality": "low",
     "ssr_enabled": False,
     "raytracing_enabled": False,
@@ -33,8 +39,8 @@ DEFAULT_PRESET_MEDIUM = {
     "name": "Preset Medium (Balanced)",
     "internal_resolution": "1280x720",
     "target_resolution": "1920x1080",
-    "upscaler": "dlss_quality",
-    "upscaler_fallback": "fsr2_quality",
+    "upscaler": "fsr4_quality",
+    "upscaler_fallback": "native",  # no second upscaler in this runtime (no DLSS, no FSR 2/3): native rendering
     "volumetrics_quality": "medium",
     "ssr_enabled": True,
     "raytracing_enabled": False,

@@ -18,6 +18,8 @@
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
 
+#include "mmcss.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -748,6 +750,9 @@ private:
 
     void worker_loop(std::stop_token stop) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // MMCSS: the XMA pump must not starve when the render thread stalls (4.1). RAII: every return below
+        // (and the stop paths) reverts the registration.
+        const leonida::MmcssAudioThread mmcss;
         timeBeginPeriod(1);
         for (;;) {
             {

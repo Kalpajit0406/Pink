@@ -129,7 +129,7 @@ Known gaps relevant here: BC6H/BC7 chunks that need a history table the repo doe
 | Texture pack | `textures.pack` + `textures.idx` | `texpack` stage | runtime | No (BC blocks portable) | package version, decoder commit (`third_party/rpf9-explorer`, `tools/rpf9dump`), `tools/bcpack.py` hash, pack format version |
 | Patch table | `patches.tbl` | `patches` stage | runtime loader | No | SHA-256 of the exact game executable, analyzer version |
 | Memory profile | `memory_profile.bin` | `memprofile` stage (from recorded sessions) | runtime classifier | No | package version, layer version, profile format version |
-| Pass cost table | `passes.json` | `costs` stage (from replays) | quality presets | **Yes** (timings) | package version, GPU key, layer version |
+| Pass cost table | `passes.json` | ~~`costs` stage (from replays)~~ — **REMOVED (3.3)**: the build no longer produces `passes.json` (no runtime consumer, no JSON parser in the runtime); `tools/pass_costs.py` is a standalone analysis tool only | quality presets (future, C-06/C-07) | **Yes** (timings) | package version, GPU key, layer version |
 
 ### 5.2 Header (all binary artifacts)
 
@@ -156,7 +156,7 @@ struct ArtifactHeader {
   textures.idx              # index; textures.pack may live on <work>
   patches.tbl
   memory_profile.bin
-  passes.json
+  # passes.json — REMOVED (3.3): not produced by the build; see tools/pass_costs.py (analysis only)
   build_manifest.json       # section 6.2
 <work>/                     # --work (large)
   shaders/ (dxbc, fssm, disasm, spirv)
@@ -179,7 +179,6 @@ Extend `make_game.py` with resumable stages. Existing stages are unchanged.
 | `texpack` | `check` (package) | `textures.pack/idx` |
 | `patches` | `check` (executable) | `patches.tbl` |
 | `memprofile` | recorded sessions | `memory_profile.bin` |
-| `costs` | recorded replays | `passes.json` |
 | `warm` | `pipelines`, `shaderpack`, `pipelines.manifest` | warmed pipeline cache |
 
 Existing `pipelines` stays the "every shader creates on this GPU" check and baseline cache; `warm` adds the draw-state pipelines seen in play.
@@ -320,7 +319,7 @@ For the owner's hardware (RTX 3050 laptop 6 GB, 24 GB RAM) the GPU is likely the
 | C-03 | Mesh draw launch through an amplification/task stage (removes the clamp pass and full waits between mesh draws; Kelvaroq reported a 40% heavy-frame drop from this class of change) | D3D12->Vulkan layer | Large CPU/GPU idle reduction | Correctness of indirect dispatch counts (65,535-group limit) |
 | C-04 | Native 32-wide variants for shaders without cross-lane ops | Shader archive (7.1) | Less ALU/register pressure on NVIDIA | Wrong flagging corrupts output; verify by replay |
 | C-05 | Offline `spirv-opt` variants | Shader archive | Small, uncertain (driver re-optimises) | Time; validate |
-| C-06 | Pass cost table + presets: skip or substitute the most expensive passes (volumetrics, SSR, shadows, SSAO and similar, found by per-pass timing, not guessed) | `passes.json` + runtime | Large on weak GPUs | Visible quality loss; some passes are required by later passes |
+| C-06 | Pass cost table + presets: skip or substitute the most expensive passes (volumetrics, SSR, shadows, SSAO and similar, found by per-pass timing, not guessed) | `passes.json` + runtime — **FUTURE**: `passes.json` is not produced by the build (3.3); needs a runtime JSON parser + a C-06/C-07 consumer before this can land | Large on weak GPUs | Visible quality loss; some passes are required by later passes |
 | C-07 | Low-cost shader variants: lower sample or step counts in loop-heavy passes (spec constants or SPIR-V patching of trip counts, behind a quality flag) | Shader archive variant kind 3 | Medium | Artifacts; experimental |
 | C-08 | Texture mip floor and texture pool cap | Memory spec residency + presets | VRAM and bandwidth | Blurrier textures |
 | C-09 | Barrier and copy audit: use `synchronization2`, minimal barriers; analyse recorded command streams offline to find redundant barriers, copies, clears and full-pipeline waits | Layer + offline analysis | Removes GPU idle bubbles | Sync bugs; validate with replay |
@@ -330,7 +329,7 @@ For the owner's hardware (RTX 3050 laptop 6 GB, 24 GB RAM) the GPU is likely the
 | C-13 | Frame pacing: limiter at 30 or 20 fps, present at most two frames ahead | Runtime | Stable pacing | Latency |
 | C-14 | Shader module lifetime (create on demand, destroy after pipeline creation) | 7.1 | RAM | Pipeline libraries may need modules alive |
 
-**Rule for C-06 and C-07:** decisions come from `passes.json`, produced offline from replays with per-pass GPU timings (timestamp queries). Never guess a pass is expensive. Identify passes by their shader-hash sets and render-target signatures, not by names.
+**Rule for C-06 and C-07:** decisions come from `passes.json`, produced offline from replays with per-pass GPU timings (timestamp queries). Never guess a pass is expensive. Identify passes by their shader-hash sets and render-target signatures, not by names. (Status 3.3: `passes.json` is not produced by the build yet — `tools/pass_costs.py` generates it standalone for analysis; wiring it into the runtime is future work.)
 
 **Reality check to keep in docs and issues:** a 7900 XTX is very roughly 5-8x faster than a 3050 laptop, and the best public numbers there are about 19-22 fps (Belobug) and about 10 fps on a 4090-class machine (Kelvaroq, self-reported). Reaching a stable 20-30 fps at 720p-1080p on the 3050 needs resolution scaling plus pass-level cuts, not shader tweaks alone. The first task is to find out whether the frame is CPU- or GPU-bound (render at 540p and 1080p; if frame time barely changes it is CPU-bound and the patch table and memory work matter more).
 
@@ -441,11 +440,11 @@ Numbers are *proposals*; replace them with O0 measurements.
 - Accept: submission-thread time reduced (report ms) with identical replay output; patched run and unpatched run both stable for 30 minutes; mismatching executable hash disables the table.
 
 ### O8 — Memory profile and pass cost table
-- Do: 7.5 generator; `costs` stage producing `passes.json` from replays.
+- Do: 7.5 generator; `passes.json` via `tools/pass_costs.py` (standalone analysis — the `costs` build stage was REMOVED, 3.3).
 - Accept: classifier boots with the profile and shows fewer reclassification events than without; `passes.json` ranks passes by GPU time with a reproducible method.
 
 ### O9 — Presets, integration, CI
-- Do: quality presets from `passes.json` (C-06, C-07), upscaler integration (C-01) if not done elsewhere, CI replay regression, docs.
+- Do: quality presets from `passes.json` (C-06, C-07 — FUTURE: needs a runtime JSON parser + consumer first, 3.3), upscaler integration (C-01) if not done elsewhere, CI replay regression, docs.
 - Accept: preset "Low" reaches the best frame time measured so far on the owner's laptop at the chosen internal resolution without visual regressions flagged in review; CI blocks merges when replay output differs.
 
 ---

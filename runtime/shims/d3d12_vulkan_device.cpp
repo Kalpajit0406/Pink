@@ -3,6 +3,7 @@
 #include "../src/sotm_accounting.h"
 #include "../src/sotm_budget.h"
 #include "../src/sotm_page_table.h"
+#include "../src/fault_worker.h"
 // A Vulkan-backed ID3D12Device (PC ABI) for the Xbox-ABI device proxy (d3d12_xs_device.cpp) to forward to.
 // Implemented: queues, allocators, command lists, fences, descriptor heaps, render-target and depth-stencil views,
 // committed buffers and textures (1D, 1D arrays, 2D, multisampled 2D, 3D) and their 1/2/3 variants, allocation
@@ -398,6 +399,8 @@ public:
         state_.assign((last_ - first_) / kPage, 0);
         idle_.assign(state_.size(), 0);
         cover_.assign(state_.size(), 1);
+        keep_hash_.assign((last_ - first_) / kKeepPiece, 0);
+        keep_known_.assign(keep_hash_.size(), 0);
         targets_.push_back({begin_, end_, shadow});
         index_targets();
     }
@@ -443,6 +446,19 @@ public:
                     if (x >= y || !t.shadow) continue;
                     std::memcpy(reinterpret_cast<void*>(x), t.shadow + (x - t.begin), y - x);
                     written += y - x;
+                }
+                // Shadow-keep (2.6): the title now holds the GPU's bytes for [a, b); record them, so the next
+                // refresh does not copy them back over a shader's newer write to the same piece. A piece that
+                // cannot be hashed is left unknown, so the refresh copies it.
+                for (std::uintptr_t piece = a & ~(kKeepPiece - 1); piece < b; piece += kKeepPiece) {
+                    const std::size_t idx = (piece - first_) / kKeepPiece;
+                    std::uint64_t hash = 0;
+                    if (hash_guarded(reinterpret_cast<const std::uint8_t*>(piece), kKeepPiece, hash, true)) {
+                        keep_hash_[idx] = hash;
+                        keep_known_[idx] = 1;
+                    } else {
+                        keep_known_[idx] = 0;
+                    }
                 }
             }
             at += pages * kPage;
@@ -678,6 +694,11 @@ public:
         const auto copy_start = std::chrono::steady_clock::now();
         pieces_.walk_ms = std::chrono::duration<double, std::milli>(copy_start - walk_start).count();
         std::size_t copied = 0;
+        // Shadow-keep (2.6): LEONIDA_SHADOW_KEEP=0 restores the whole-page copy.
+        static const bool keep = [] {
+            char value[4] = {};
+            return !(GetEnvironmentVariableA("LEONIDA_SHADOW_KEEP", value, sizeof(value)) == 1 && value[0] == '0');
+        }();
         for (const Job& job : jobs_) {
             std::uint8_t* run_dst = nullptr;
             const std::uint8_t* run_src = nullptr;
@@ -692,25 +713,85 @@ public:
                     copy_run(run_dst, run_src, run_bytes, job.streaming);
                 run_bytes = 0;
             };
-            for_each_target(begin_ + job.offset, begin_ + job.offset + job.bytes,
+            // The keep decision for this job's range, made once and applied to every target over it: a piece
+            // the title did not change since it was last copied is skipped, so the copy never overwrites what
+            // a shader wrote into it. The hash is of the title's full 256-byte piece (stable across jobs and
+            // targets); an unreadable piece is copied, not skipped, and records no hash.
+            const std::uintptr_t job_begin = begin_ + job.offset;
+            const std::uintptr_t job_end = job_begin + job.bytes;
+            const std::uintptr_t keep_begin = job_begin & ~(kKeepPiece - 1);
+            const std::uintptr_t keep_end = (job_end + kKeepPiece - 1) & ~(kKeepPiece - 1);
+            std::size_t keep_pieces = 0;
+            if (keep) {
+                keep_pieces = (keep_end - keep_begin) / kKeepPiece;
+                keep_changed_.assign(keep_pieces, 0);
+                for (std::size_t k = 0; k < keep_pieces; ++k) {
+                    const std::uintptr_t piece = keep_begin + k * kKeepPiece;
+                    const std::size_t idx = (piece - first_) / kKeepPiece;
+                    std::uint64_t hash = 0;
+                    ++pieces_.keep_compared;
+                    if (!hash_guarded(reinterpret_cast<const std::uint8_t*>(piece), kKeepPiece, hash, true)) {
+                        keep_changed_[k] = 1;
+                        continue;
+                    }
+                    if (!keep_known_[idx] || keep_hash_[idx] != hash) {
+                        keep_changed_[k] = 1;
+                        keep_hash_[idx] = hash;
+                        keep_known_[idx] = 1;
+                    }
+                }
+            }
+            for_each_target(job_begin, job_end,
                             [&](const Target& t, std::uintptr_t from, std::uintptr_t to) {
-                                std::uint8_t* dst = t.shadow + (from - t.begin);
-                                const auto* src = reinterpret_cast<const std::uint8_t*>(from);
-                                const std::size_t n = to - from;
                                 ++pieces_.pieces;
-                                pieces_.short_pieces += n < kPage;
-                                const bool follows = run_bytes && run_dst + run_bytes == dst && run_src + run_bytes == src;
-                                pieces_.joinable += follows;
-                                if (join && follows) {
-                                    run_bytes += n;
-                                } else {
-                                    flush();
-                                    run_dst = dst;
-                                    run_src = src;
-                                    run_bytes = n;
-                                    if (!join) flush();
+                                pieces_.short_pieces += (to - from) < kPage;
+                                if (!keep) {
+                                    std::uint8_t* dst = t.shadow + (from - t.begin);
+                                    const auto* src = reinterpret_cast<const std::uint8_t*>(from);
+                                    const std::size_t n = to - from;
+                                    const bool follows = run_bytes && run_dst + run_bytes == dst && run_src + run_bytes == src;
+                                    pieces_.joinable += follows;
+                                    if (join && follows) {
+                                        run_bytes += n;
+                                    } else {
+                                        flush();
+                                        run_dst = dst;
+                                        run_src = src;
+                                        run_bytes = n;
+                                        if (!join) flush();
+                                    }
+                                    copied += n;
+                                    return;
                                 }
-                                copied += n;
+                                // Only the pieces the title changed reach the run; an unchanged piece breaks the
+                                // run (the next changed piece does not follow it), so the join logic is unchanged.
+                                for (std::uintptr_t piece = from & ~(kKeepPiece - 1); piece < to;
+                                     piece += kKeepPiece) {
+                                    const std::size_t k = (piece - keep_begin) / kKeepPiece;
+                                    // Out of range (cannot happen: the piece is inside the job) copies, it does
+                                    // not skip: a missed copy is a stale shadow, an extra copy is only work.
+                                    if (k < keep_pieces && !keep_changed_[k]) {
+                                        ++pieces_.keep_kept;
+                                        continue;
+                                    }
+                                    const std::uintptr_t a = std::max(piece, from);
+                                    const std::uintptr_t b = std::min(piece + kKeepPiece, to);
+                                    std::uint8_t* dst = t.shadow + (a - t.begin);
+                                    const auto* src = reinterpret_cast<const std::uint8_t*>(a);
+                                    const std::size_t n = b - a;
+                                    const bool follows = run_bytes && run_dst + run_bytes == dst && run_src + run_bytes == src;
+                                    pieces_.joinable += follows;
+                                    if (join && follows) {
+                                        run_bytes += n;
+                                    } else {
+                                        flush();
+                                        run_dst = dst;
+                                        run_src = src;
+                                        run_bytes = n;
+                                        if (!join) flush();
+                                    }
+                                    copied += n;
+                                }
                             });
             flush();
         }
@@ -730,12 +811,16 @@ public:
             state_.insert(state_.begin(), n, std::uint8_t(0));
             idle_.insert(idle_.begin(), n, std::uint8_t(0));
             cover_.insert(cover_.begin(), n, 0u);
+            keep_hash_.insert(keep_hash_.begin(), n * (kPage / kKeepPiece), std::uint64_t(0));
+            keep_known_.insert(keep_known_.begin(), n * (kPage / kKeepPiece), std::uint8_t(0));
             first_ = first;
         }
         if (last > last_) {
             state_.resize((last - first_) / kPage, 0);
             idle_.resize(state_.size(), 0);
             cover_.resize(state_.size(), 0);
+            keep_hash_.resize((last - first_) / kKeepPiece, 0);
+            keep_known_.resize(keep_hash_.size(), 0);
             last_ = last;
         }
         alias_generation_ = ~std::uint64_t(0);  // the new pages' alias marks
@@ -755,6 +840,12 @@ public:
             cover_[at + i] += other.cover_[i];
             idle_[at + i] = other.idle_[i];
         }
+        // Shadow-keep (2.6): the absorbed tracker's targets may hold older bytes than this tracker's for the
+        // same pieces, so the hashes for its range are dropped -- the next refresh copies those pieces to every
+        // target, bringing the absorbed copies up to date. (extend() already left new pages unknown.)
+        const std::size_t piece_at = (other.first_ - first_) / kKeepPiece;
+        const std::size_t piece_count = (other.last_ - other.first_) / kKeepPiece;
+        for (std::size_t k = 0; k < piece_count; ++k) keep_known_[piece_at + k] = 0;
         targets_.insert(targets_.end(), other.targets_.begin(), other.targets_.end());
         if (other.map_generation_ != map_generation_) map_generation_ = ~std::uint64_t(0);
         // Its clean write-watched pages are clean as of its last asking: this tracker asks from the older of the two.
@@ -916,6 +1007,7 @@ public:
     // joined those, and the milliseconds of the walk (queries, guards, under the lock) and of the copies.
     struct Pieces {
         std::uint64_t pieces = 0, short_pieces = 0, joinable = 0, calls = 0, gpu_calls = 0;
+        std::uint64_t keep_compared = 0, keep_kept = 0;  // 2.6: 256-byte pieces hashed, and skipped (title unchanged)
         double walk_ms = 0, copy_ms = 0;
     };
     const Pieces& pieces() const { return pieces_; }
@@ -1203,6 +1295,18 @@ private:
     SRWLOCK lock_ = SRWLOCK_INIT;          // state_, cover_, the targets, and the protection of the pages
     Vector<std::uint8_t> state_;           // per 4 KiB page
     Vector<std::uint32_t> cover_;          // per 4 KiB page: the targets that read it
+    // Shadow-keep (2.6): per-256-byte piece, the title's bytes as last copied forward, so a refresh copies only
+    // the pieces the title actually changed and never overwrites what a shader wrote into a copy. A page the
+    // title wrote holds the newer bytes already for the whole page (write_back drops the GPU's result for it);
+    // within that page the title may have written a few pieces while a shader wrote others, and a whole-page
+    // copy would clobber the shader's. keep_hash_ is the guarded hash of the title's full 256-byte piece;
+    // keep_known_ says whether the hash is set (0: copy unconditionally). Sized with state_ in the constructor
+    // and extend(). Mutated only by refresh(), fill() and write_back(), all serialized by
+    // DeviceState::shadow_mutex like the rest of the refresh-only state; keep_changed_ is refresh()'s scratch.
+    static constexpr std::size_t kKeepPiece = 256;
+    Vector<std::uint64_t> keep_hash_;      // per 256-byte piece of [first_, last_)
+    Vector<std::uint8_t> keep_known_;      // per piece: whether keep_hash_ holds a hash
+    Vector<std::uint8_t> keep_changed_;    // refresh() only, scratch: per piece of the current job, title changed
     Vector<Target> targets_;               // by start
     Vector<std::uintptr_t> reach_;         // see index_targets
     std::size_t target_bytes_ = 0;
@@ -2728,6 +2832,8 @@ struct DeviceState {
             shadow_pieces.joinable += p.joinable;
             shadow_pieces.calls += p.calls;
             shadow_pieces.gpu_calls += p.gpu_calls;
+            shadow_pieces.keep_compared += p.keep_compared;
+            shadow_pieces.keep_kept += p.keep_kept;
             shadow_pieces.walk_ms += p.walk_ms;
             shadow_pieces.copy_ms += p.copy_ms;
         }
@@ -2769,11 +2875,11 @@ struct DeviceState {
         std::fprintf(stderr,
                      "[rt] d3d12: slot-133 shadow copies as pieces, a refresh: %.1f pieces (%.1f under 4 KiB, %.1f going on "
                      "where the one before ended), %.1f copy calls (%.1f offered to the GPU); walk %.3f ms, copies %.3f "
-                     "ms\n",
+                     "ms; %.1f 256-byte pieces kept by the shadow-keep compare\n",
                      double(shadow_pieces.pieces) / count, double(shadow_pieces.short_pieces) / count,
                      double(shadow_pieces.joinable) / count, double(shadow_pieces.calls) / count,
                      double(shadow_pieces.gpu_calls) / count, shadow_pieces.walk_ms / count,
-                     shadow_pieces.copy_ms / count);
+                     shadow_pieces.copy_ms / count, double(shadow_pieces.keep_kept) / count);
         shadow_pieces = {};
         shadow_copy_bytes = {};
         shadow_logged = shadow_submissions;
@@ -8315,6 +8421,11 @@ public:
     VkImage descriptor_image() const { return shared_zero_ ? image_ : image(); }
     bool host_initialized_image() const { return host_transfer_; }
     bool unbound_attachment() const { return deferred_attachment_ && !deferred_attachment_->bound(); }
+    // (1.3) Whether this resource's bindless keys are still unpublished (a deferred-stream texture whose
+    // first upload has not been published yet). The eviction filter skips such a texture: it is about to be
+    // shown, not idle. Atomic and lock-free, unlike the pending_image_keys map (descriptor_mutex), so the
+    // filter can read it under title_texture_mutex.
+    bool deferred_stream() const { return deferred_stream_.load(std::memory_order_relaxed); }
     VkDeviceSize image_backing_bytes() const { return unbound_attachment() ? 0 : image_backing_bytes_; }
     // A placed image whose memory waits for its first use (create_texture) gets it here.
     bool ensure_texture_bound() const { return !deferred_attachment_ || deferred_attachment_->ensure(); }
@@ -8383,6 +8494,16 @@ public:
     void mark_title_texture() { title_texture_ = true; }
     void note_shader_view() const { shader_views_.fetch_add(1, std::memory_order_relaxed); }
     std::uint32_t shader_views() const { return shader_views_.load(std::memory_order_relaxed); }
+    // Last console-heap T# bind of this resource (bind_title_image), ms since boot. The eviction filter reads it
+    // lock-free: binds run under descriptor_mutex, eviction under title_texture_mutex, so no lock couples them.
+    // (shader_views_ above is a cumulative count, not liveness: it never decreases.)
+    void note_bound() const {
+        last_bound_ms_.store(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count()),
+                             std::memory_order_relaxed);
+    }
+    std::uint64_t last_bound_ms() const { return last_bound_ms_.load(std::memory_order_relaxed); }
     // The element a CPU copy moves (a 4x4 block for block-compressed formats), as WriteToSubresource takes it.
     leonida::BlockFormat copy_element() const { return leonida::copy_block_format(binding_, VK_IMAGE_ASPECT_COLOR_BIT); }
     // WriteToSubresource of this subresource is a host copy now (VK_EXT_host_image_copy, image in GENERAL), not a
@@ -10093,6 +10214,7 @@ private:
     void* title_address_ = nullptr;    // where the title placed this texture (place_at_title_address), or null
     bool title_texture_ = false;       // mark_title_texture
     mutable std::atomic<std::uint32_t> shader_views_{0};  // T#s written for it (write_image_descriptor), for the census
+    mutable std::atomic<std::uint64_t> last_bound_ms_{0};  // last bind_title_image sample (ms since boot), for eviction
     std::atomic<bool> title_mapped_{false};  // Map told the registry
     bool rgb96_ = false;
     VkImageAspectFlags aspects_ = 0;
@@ -13874,6 +13996,8 @@ TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWord
                                       r.has_view_format_list(), r.uint_backed()))
             return refuse("no view for the T#'s format or range");
         r.note_shader_view();  // Include descriptors written directly into title heaps.
+        r.note_bound();        // This T# path is the dominant sampling path; last_used_ms is only refreshed on
+                               // slot-70 SRV placement, so eviction must see this bind too.
         if (r.sparse_image()) sparse = r.id();
     }
     if (sparse) device.context->note_shader_image(sparse);
@@ -15679,9 +15803,10 @@ public:
         };
         static const auto period = std::chrono::milliseconds(setting("LEONIDA_TITLE_TEXTURE_PERIOD_MS", 16));
         static const std::uint64_t check_budget = setting("LEONIDA_TITLE_TEXTURE_CHECK_KB", 4096) << 10;
-        static const std::uint64_t fill_budget = setting("LEONIDA_TITLE_TEXTURE_FILL_MB", 32) << 20;
         // And at most this long filling a pass (0: no limit); a texture already started is finished.
-        static const std::uint64_t fill_budget_ns =
+        // The base is the stage-ms cap (LEONIDA_TITLE_TEXTURE_FILL_MS, else LEONIDA_MEM_TEXTURE_STAGE_MS);
+        // the per-pass value triples while a >=1,024-slot backlog drains (see below).
+        static const std::uint64_t fill_budget_ns_base =
             (std::getenv("LEONIDA_TITLE_TEXTURE_FILL_MS")
                  ? setting("LEONIDA_TITLE_TEXTURE_FILL_MS", 8)
                  : leonida::sotm::budget_config().texture_stage_ms) *
@@ -15702,6 +15827,43 @@ public:
         std::optional<InTitleTextures> inside(std::in_place);
         TitleTextureStats& stats = title_stats_;
         ++stats.passes;
+        // VRAM-tiered per-frame staging byte budget (2.2). The flat 32 MiB default starved the world-load
+        // stream (a ~38,000-image burst): at 16 ms a pass it drains at most 2 GiB/s. Tiers from the effective
+        // VRAM budget (driver heap, clamped by LEONIDA_MAX_VRAM_MB); LEONIDA_TITLE_TEXTURE_FILL_MB, when set,
+        // still wins (including an explicit 0). While the previous pass deferred >=1,024 textures, bytes and
+        // time both triple so the backlog drains instead of growing. The byte-based prefetch limit caps the
+        // fill below the tiered budget when host commit headroom is low (critical <1.5 GiB -> 16 MiB/frame,
+        // pressured <4 GiB -> 64 MiB/frame); it is a safety limit, so it overrides the 3x catch-up rather
+        // than multiplying with it. Unset host budget, or a failed reading, means no cap (fail open).
+        // Windows-only: the commit figure is GetProcessMemoryInfo (memory_figures.h).
+        const bool catching_up = title_last_pass_deferred_ >= 1024;
+        const std::uint64_t tiered_fill_mb = [] {
+            const std::uint64_t vram = leonida::sotm::effective_vram_budget(
+                leonida::memory_figures::latest_vram(), leonida::sotm::budget_config());
+            if (!vram || vram <= (6ull << 30)) return std::uint64_t{96};
+            if (vram <= (8ull << 30)) return std::uint64_t{128};
+            return std::uint64_t{192};
+        }();
+        const std::uint64_t fill_budget = [&] {
+            std::uint64_t budget =
+                (setting("LEONIDA_TITLE_TEXTURE_FILL_MB", tiered_fill_mb) << 20) * (catching_up ? 3 : 1);
+#ifdef _WIN32
+            const leonida::sotm::BudgetConfig& cfg = leonida::sotm::budget_config();
+            if (cfg.max_host_ram_bytes) {
+                const std::uint64_t priv = leonida::memory_figures::private_bytes(
+                    leonida::memory_figures::process_memory());
+                if (priv && priv < cfg.max_host_ram_bytes) {
+                    const std::uint64_t headroom = cfg.max_host_ram_bytes - priv;
+                    std::uint64_t prefetch_limit = 0;
+                    if (headroom < (1536ull << 20)) prefetch_limit = 16ull << 20;
+                    else if (headroom < (4ull << 30)) prefetch_limit = 64ull << 20;
+                    if (prefetch_limit) budget = (std::min)(budget, prefetch_limit);
+                }
+            }
+#endif
+            return budget;
+        }();
+        const std::uint64_t fill_budget_ns = fill_budget_ns_base * (catching_up ? 3 : 1);
         // A fill this pass makes can submit, and a submission destroys a retired image, whose destructor reaches
         // title_texture_gone while this thread holds the registry mutex: the entry stops naming the resource and is
         // erased by drain_titles_gone after the pass. Every walk below visits a snapshot, never an iterator into the
@@ -15712,7 +15874,7 @@ public:
                                    : leonida::title_texture_snapshot(state_.title_textures);
         if (async) title_slice_ = entries.size() == 128 ? entries.back().first + 1 : 0;
         title_pass_ = true;
-        std::uint64_t checked = 0, filled = 0, fill_pass_ns = 0;
+        std::uint64_t checked = 0, filled = 0, fill_pass_ns = 0, deferred_this_pass = 0;
         const auto visit = [&](TitleTexture& t) {
             // A slot-133 texture's guessed layout (no slot-70 view yet) is only used once the title maps it.
             if (t.gpu_written || !t.layout_known || !t.resource || (t.handed_off && !t.stale) ||
@@ -15728,6 +15890,7 @@ public:
             };
             if (t.stale && !always && out_of_budget()) {
                 ++stats.deferred;
+                ++deferred_this_pass;
                 return;
             }
             std::uint64_t hash = 0;
@@ -15787,6 +15950,7 @@ public:
             if (!always && out_of_budget()) {
                 t.stale = true;
                 ++stats.deferred;
+                ++deferred_this_pass;
                 return;
             }
             const auto fill_start = clock::now();
@@ -15915,16 +16079,30 @@ public:
         }
         stats.hashed += checked;
         stats.filled_bytes += filled;
+        title_last_pass_deferred_ = deferred_this_pass;  // the 2.2 catch-up signal for the next pass
         stats.max_pass_bytes = std::max(stats.max_pass_bytes, filled);
         std::vector<Resource*> release;
         const auto retire_hold = (leonida::sotm::budget_config().evict &&
                                   leonida::sotm::current_pressure() >= leonida::sotm::PressureTier::Critical)
                                      ? std::chrono::milliseconds(2000)
                                      : std::chrono::milliseconds(3000);
-        std::erase_if(retired_title_textures_, [&](const auto& r) {
-            if (now - r.first < retire_hold) return false;  // descriptors may still be in flight
-            retired_backing_ -= r.second->image_backing_bytes();
-            release.push_back(r.second);
+        // Ticket gate (this runs under title_texture_mutex; completed_retire_ticket takes the backend's
+        // submit_mutex_, which no path takes while holding title_texture_mutex, so the order is safe).
+        // completed==0 means the device is lost or nothing was ever submitted: the wall-clock hold is the
+        // only gate then, and the 30 s fallback below still bounds a stalled queue.
+        const std::uint64_t completed_ticket = state_.context->completed_retire_ticket();
+        std::erase_if(retired_title_textures_, [&](const RetiredTitleTexture& r) {
+            if (now - r.retired_at < retire_hold) return false;  // wall-clock minimum, not the safety
+            if (r.retire_ticket && completed_ticket < r.retire_ticket) {
+                if (now - r.retired_at < std::chrono::seconds(30)) return false;  // a submission may still read it
+                std::fprintf(stderr,
+                             "[rt] retired title texture held past 30 s (retire ticket %llu, completed %llu): "
+                             "releasing; the queue may be stalled\n",
+                             static_cast<unsigned long long>(r.retire_ticket),
+                             static_cast<unsigned long long>(completed_ticket));
+            }
+            retired_backing_ -= r.resource->image_backing_bytes();
+            release.push_back(r.resource);
             return true;
         });
         evict_idle_title_textures(steady_now_ms());
@@ -15975,6 +16153,8 @@ private:
         std::chrono::steady_clock::time_point last_log{};
     };
     TitleTextureStats title_stats_;                                 // under title_texture_mutex
+    std::uint64_t title_last_pass_deferred_ = 0;                    // under title_texture_mutex: textures the last
+                                                                    // refresh pass deferred for budget (2.2 catch-up)
     bool title_pass_ = false;                                      // in refresh_title_textures, likewise
     std::atomic<std::int64_t> title_refreshed_{0};                 // steady_clock ticks of the last pass
     std::atomic<std::uint64_t> refreshed_present_{~std::uint64_t(0)};  // LEONIDA_REFRESH_PER_FRAME: present of the last full refresh
@@ -16062,6 +16242,9 @@ private:
         title_filler_->wake.notify_one();
     }
     void run_title_filler(TitleFiller& f) {
+        // (2.7) The fill worker reads title memory (guarded copies) and uploads it: the fault handler treats
+        // its faults on title pages as the title's own.
+        leonida::set_title_memory_worker();
         using clock = std::chrono::steady_clock;
         auto since = clock::now();
         for (;;) {
@@ -16142,7 +16325,18 @@ private:
     bool fill_unlocked(std::uint64_t address, Resource& r, const rt::xg_xs::Texture& layout, std::uint64_t cpu,
                        std::uint64_t fills, std::uint32_t first_mip, bool every_byte, TitleFiller& f) {
         const std::uint64_t span = layout.layout.size;
-        f.tiled.resize(std::size_t(span));
+        try {
+            f.tiled.resize(std::size_t(span));
+        } catch (const std::bad_alloc&) {
+            // (2.7) As in fill_title_texture: an out-of-memory fill fails (false, stale) instead of terminating.
+            std::fprintf(stderr, "[rt] d3d12: title texture fill (unlocked) out of memory (span %llu), retrying "
+                                 "later\n",
+                         static_cast<unsigned long long>(span));
+            std::lock_guard lock(state_.title_texture_mutex);
+            const auto it = state_.title_textures.find(address);
+            if (it != state_.title_textures.end() && it->second->resource == &r) it->second->stale = true;
+            return false;
+        }
         const bool copied = copy_guarded(f.tiled.data(), reinterpret_cast<const std::uint8_t*>(cpu), std::size_t(span),
                                          title_memory_write_combined(cpu));
         std::uint64_t hash = 0, full = 0;
@@ -16178,6 +16372,7 @@ private:
         if (t.fills != fills) return true;  // another fill recorded itself in between: its hash is as good
         if (t.owned && !t.fills) r.publish_streamed_texture();
         t.last_used_ms = steady_now_ms();
+        title_last_fill_ms_ = steady_now_ms();  // (2.8) the staging eviction reads this
         t.hash = hash;
         t.hashed = true;
         t.full_hash = full;
@@ -16185,6 +16380,13 @@ private:
         ++t.fills;
         ++title_stats_.fills;
         title_stats_.fill_bytes += span;
+        // (2.7) As in fill_title_texture: record the upload, so the handoff's can_decommit can tell an
+        // uploaded page from one that was never uploaded. This is a staged fill, so it records the submission;
+        // the handoff waits for the in-flight uploads before it decommits.
+        const std::uint32_t frame =
+            state_.context ? static_cast<std::uint32_t>(state_.context->submitted_retire_ticket()) : 0;
+        leonida::sotm::page_table().mark_gpu_upload(static_cast<std::uintptr_t>(t.cpu),
+                                                    static_cast<std::size_t>(span), frame);
         maybe_handoff_title_texture(t);
         return true;
     }
@@ -16211,6 +16413,9 @@ private:
             geometry_refresher_ = std::make_unique<GeometryRefresher>();
             GeometryRefresher* r = geometry_refresher_.get();
             r->thread = std::thread([this, r] {
+                // (2.7) The geometry refresher reads title memory (geometry data): the fault handler treats
+                // its faults on title pages as the title's own.
+                leonida::set_title_memory_worker();
                 for (;;) {
                     {
                         std::unique_lock lock(r->mutex);
@@ -16235,9 +16440,20 @@ private:
     std::chrono::steady_clock::time_point title_retry_all_{};      // likewise
     leonida::TitleWriteRanges title_map_changes_;                  // likewise, scratch
     VkDeviceSize retired_backing_ = 0;
-    std::vector<std::pair<std::chrono::steady_clock::time_point, Resource*>> retired_title_textures_;  // likewise
+    // A retired title texture: when it was retired, the submitted retire ticket at that moment, and the resource.
+    // The drain releases it only once the completed ticket has passed the retire ticket, so no in-flight submission
+    // can still sample it; the wall-clock hold below is a minimum, not the safety.
+    struct RetiredTitleTexture {
+        std::chrono::steady_clock::time_point retired_at{};
+        std::uint64_t retire_ticket = 0;
+        Resource* resource = nullptr;
+    };
+    std::vector<RetiredTitleTexture> retired_title_textures_;  // likewise
     std::vector<std::uint8_t> title_tiled_, title_linear_;         // scratch, under title_texture_mutex
     std::vector<std::uint64_t> title_columns_;
+    // (2.8) steady_now_ms() of the last successful title texture fill (either fill path). The staging
+    // eviction below shrinks the scratch only after it has been idle this long under pressure.
+    std::uint64_t title_last_fill_ms_ = 0;
 
     // The rest under title_texture_mutex.
     bool refuse_title_view(const char* why, const rt::xg_xs::ResourceDesc& d, std::uint64_t address) {
@@ -16486,10 +16702,12 @@ private:
     void retire_title_texture(TitleTexture& t) {
         if (!t.owned || !t.resource) return;
         // Its T#s leave the hash table now (a later texture at the address takes them over); the image itself goes
-        // a few seconds later, when no submission can still read it.
+        // later, once the completed retire ticket has passed the ticket stamped here, so no submission in flight
+        // at retire time can still read it. The wall-clock hold in the drain is a minimum, not the safety.
         if (t.resource->image_address()) state_.forget_image(t.resource->image_address());
         retired_backing_ += t.resource->image_backing_bytes();
-        retired_title_textures_.emplace_back(std::chrono::steady_clock::now(), t.resource);
+        retired_title_textures_.push_back(
+            {std::chrono::steady_clock::now(), state_.context->submitted_retire_ticket(), t.resource});
         t.resource = nullptr;
         ++title_stats_.retired;
     }
@@ -16509,8 +16727,39 @@ private:
             age_ms = 3000;
             max_evict = 128ull << 20;
         } else if (pressure == leonida::sotm::PressureTier::OverBudget) {
-            age_ms = 500;
+            // 500 ms evicted textures the world-entry stream was still filling: at world load a texture can sit
+            // unbound for seconds between its first mip arriving and the title sampling it. 5 s still bounds the
+            // backlog (the cap above is 384 MiB per sweep).
+            age_ms = 5000;
             max_evict = 384ull << 20;
+        }
+        // (2.8) Staging eviction: the upload ring and the fill scratch, not just the textures. The ring's slot
+        // buffers are sized to the largest upload they served and the fill scratch to the largest texture, so a
+        // burst of large textures leaves both holding that much memory indefinitely. Under high pressure only
+        // (Critical+, ~85% VRAM / 95% host -- the forks' 90%/85% of DXGI budget, retuned to pink's pressure
+        // tiers) and only after 120 s idle (the forks' 120 s; their 300-frame figure is ~5 s at 60 fps and far
+        // too eager here, since re-allocating staging on resume is the cost), free them. The shadow trackers
+        // need no eviction: they are tied to live Resources and removed when the Resource dies (remove_shadow),
+        // and the DStorage staging pool holds no memory of its own (bookkeeping only).
+        if (pressure >= leonida::sotm::PressureTier::Critical) {
+            constexpr std::uint64_t kStagingIdleMs = 120000;
+            std::uint64_t ring_freed = 0;
+            {
+                std::lock_guard upload_lock(state_.title_upload_mutex);
+                ring_freed = state_.title_upload.evict_idle(state_, now_ms, kStagingIdleMs);
+            }
+            std::uint64_t scratch_freed = 0;
+            if (title_last_fill_ms_ != 0 && now_ms >= title_last_fill_ms_ + kStagingIdleMs) {
+                scratch_freed = title_tiled_.capacity() + title_linear_.capacity();
+                std::vector<std::uint8_t>().swap(title_tiled_);
+                std::vector<std::uint8_t>().swap(title_linear_);
+            }
+            if (ring_freed || scratch_freed)
+                std::fprintf(stderr,
+                             "[rt] d3d12: staging eviction: upload ring %llu bytes, fill scratch %llu bytes "
+                             "(idle 120 s, pressure %d)\n",
+                             static_cast<unsigned long long>(ring_freed),
+                             static_cast<unsigned long long>(scratch_freed), static_cast<int>(pressure));
         }
         struct Candidate {
             std::uint64_t last_used;
@@ -16521,10 +16770,13 @@ private:
         for (const auto& [addr, ptr] : state_.title_textures) {
             const TitleTexture& t = *ptr;
             if (!t.owned || !t.resource || t.mapped || t.gpu_written || !t.fills || t.unbound_bytes ||
-                t.handed_off || !t.backing_bytes)
+                t.handed_off || !t.backing_bytes || t.memory.pending() || t.resource->deferred_stream())
                 continue;
-            if (now_ms >= t.last_used_ms + age_ms) {
-                candidates.push_back({t.last_used_ms, addr, t.backing_bytes});
+            // last_used_ms is refreshed only on slot-70 SRV placement; a texture sampled through a console-heap
+            // T# (the dominant path) refreshes the resource's last_bound_ms instead. Evict on the later of the two.
+            const std::uint64_t last_used = (std::max)(t.last_used_ms, t.resource->last_bound_ms());
+            if (now_ms >= last_used + age_ms) {
+                candidates.push_back({last_used, addr, t.backing_bytes});
             }
         }
         if (candidates.empty()) return;
@@ -16589,6 +16841,14 @@ private:
             if (seg_end <= at) { note(c_notpriv); return; }
             at = seg_end;
         }
+        // (2.7) Never decommit a page whose upload has not finished. A staged fill submits the GPU copy and
+        // returns: the copy is still in flight when the handoff runs immediately after the fill, so the GPU
+        // would read a decommitted page. Wait for the in-flight staged uploads (a no-op when none are
+        // pending; the wait takes no lock, matching the MakeResident idiom) before the pages are dropped.
+        // Only staged textures need it: a host copy and WriteToSubresource are synchronous (waited for) by
+        // the time the fill returns. The wait is after the cheap checks above, so it only stalls a handoff
+        // that is about to decommit.
+        if (t.resource && t.resource->staged_title()) state_.title_upload.wait_pending(state_);
         leonida::sotm::page_table().mark_device_only(aligned_begin, aligned_end);
         const std::size_t decommit_bytes = aligned_end - aligned_begin;
         if (VirtualFree(reinterpret_cast<void*>(aligned_begin), decommit_bytes, MEM_DECOMMIT)) {
@@ -16705,7 +16965,17 @@ private:
         if (t.stale) t.handed_off = false;
         const std::uint64_t span = layout.layout.size;
         if (!title_texture_readable(t)) return 0;
-        title_tiled_.resize(std::size_t(span));
+        try {
+            title_tiled_.resize(std::size_t(span));
+        } catch (const std::bad_alloc&) {
+            // (2.7) An out-of-memory fill is a failure, not a termination: dstorage.cpp returns
+            // E_OUTOFMEMORY the same way. This function's failure signal is 0 (and stale, so the refresh
+            // retries it instead of uploading a half-filled texture).
+            std::fprintf(stderr, "[rt] d3d12: title texture fill out of memory (span %llu), retrying later\n",
+                         static_cast<unsigned long long>(span));
+            t.stale = true;
+            return 0;
+        }
         if (!copy_guarded(title_tiled_.data(), reinterpret_cast<const std::uint8_t*>(t.cpu), std::size_t(span),
                           title_memory_write_combined(t.cpu))) {
             // The section changed after VirtualQuery. Preserve the last complete upload and retry.
@@ -16749,7 +17019,17 @@ private:
                     const auto& mip = layout.layout.plane[0].mips[level];
                     const std::uint32_t row_pitch = mip.width_elements * layout.format.bytes;
                     const std::uint32_t slice_pitch = row_pitch * mip.height_elements;
-                    title_linear_.resize(std::size_t(slice_pitch) * (volume ? mip.depth : 1));
+                    try {
+                        title_linear_.resize(std::size_t(slice_pitch) * (volume ? mip.depth : 1));
+                    } catch (const std::bad_alloc&) {
+                        // (2.7) As above: an out-of-memory fill fails (0, stale) instead of terminating.
+                        std::fprintf(stderr,
+                                     "[rt] d3d12: title texture subresource fill out of memory (slice_pitch %u), "
+                                     "retrying later\n",
+                                     slice_pitch);
+                        t.stale = true;
+                        return 0;
+                    }
                     rt::xg_xs::copy_elements<false>(layout, level, slice, title_tiled_.data(), title_linear_.data(),
                                                     row_pitch, slice_pitch, title_columns_);
                     if (trace_pool && !nonzero)
@@ -16775,12 +17055,22 @@ private:
                          int(staged), int(nonzero));
         if (t.owned && !t.fills) t.resource->publish_streamed_texture();
         t.last_used_ms = steady_now_ms();
+        title_last_fill_ms_ = steady_now_ms();  // (2.8) the staging eviction reads this
         t.hash = hash;
         t.hashed = true;
         t.stale = false;
         ++t.fills;
         ++title_stats_.fills;
         title_stats_.fill_bytes += span;
+        // (2.7) The upload landed: record it, so the handoff's can_decommit can tell an uploaded page from
+        // one that was never uploaded. The frame is bookkeeping only (lastUseFrame has no production reader);
+        // the retire ticket is a monotonically increasing submit counter, so it works as a recency marker.
+        // For a staged fill this records the submission, not the GPU completion: the handoff waits for the
+        // in-flight uploads before it decommits (below), so the two together are the guarantee.
+        const std::uint32_t frame =
+            state_.context ? static_cast<std::uint32_t>(state_.context->submitted_retire_ticket()) : 0;
+        leonida::sotm::page_table().mark_gpu_upload(static_cast<std::uintptr_t>(t.cpu),
+                                                    static_cast<std::size_t>(span), frame);
         maybe_handoff_title_texture(t);
         return span;
     }
@@ -17204,6 +17494,12 @@ public:
     // so active render targets and buffers are retained in device-local memory under pressure.
     HRESULT STDMETHODCALLTYPE MakeResident(UINT count, ID3D12Pageable* const* objects) override {
         if (count && !objects) return E_INVALIDARG;
+        // Wait-until-mapped (2.4): this call promises the objects are ready to use. The staged title uploads
+        // are GPU-ordered, but a return before they land lets the title use the objects (including CPU reads)
+        // before the bytes are there -- the fork's MakeResident race, where the call returned before the
+        // mapping was real. Wait for the transfers in flight first; see TitleImageUpload::wait_pending for
+        // why this is done here and not per fill.
+        state_.title_upload.wait_pending(state_);
         auto pfnSetPriority = state_.info.set_device_memory_priority;
         if (pfnSetPriority) {
             for (UINT i = 0; i < count; ++i) {
@@ -17267,6 +17563,10 @@ public:
                                                   ID3D12Pageable* const* objects, ID3D12Fence* fence,
                                                   UINT64 value) override {
         if ((count && !objects) || (flags & ~D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET)) return E_INVALIDARG;
+        // Wait-until-mapped (2.4): the fence promises the objects are ready to use. Do not signal it before
+        // the staged uploads in flight have landed (see MakeResident above); a fence signalled early lets
+        // the title's queue Wait return and the title use the objects before the bytes are there.
+        state_.title_upload.wait_pending(state_);
         return fence ? fence->Signal(value) : S_OK;
     }
 
@@ -19788,6 +20088,23 @@ public:
             opts->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
             return d3d12_trace::result(method, S_OK);
         }
+        case D3D12_FEATURE_D3D12_OPTIONS6: {
+            if (size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS6)) return d3d12_trace::result(method, E_INVALIDARG);
+            auto* opts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS6*>(data);
+            *opts = {};
+            // A recognised feature whose capability the hardware lacks is answered S_OK with the capability
+            // filled in-band, never E_INVALIDARG (the default below is only for unrecognised features). The
+            // backend enables no fragment-shading-rate extension (no VK_KHR_fragment_shading_rate, no density
+            // map) and has no background-processing support, so variable-rate shading is honestly unsupported:
+            // a title that sizes its shading from this tier plans for full-rate shading, not for VRS it cannot
+            // have. (Series S is VRS Tier 2 in hardware; this layer does not honour it.)
+            opts->AdditionalShadingRatesSupported = FALSE;
+            opts->PerPrimitiveShadingRateSupportedWithViewportIndexing = FALSE;
+            opts->VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+            opts->ShadingRateImageTileSize = 0;
+            opts->BackgroundProcessingSupported = FALSE;
+            return d3d12_trace::result(method, S_OK);
+        }
         case D3D12_FEATURE_D3D12_OPTIONS7: {
             if (size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS7)) return d3d12_trace::result(method, E_INVALIDARG);
             auto* opts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7*>(data);
@@ -20997,6 +21314,32 @@ private:
         VkPhysicalDeviceHostImageCopyPropertiesEXT host{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &host};
         properties2(state_.info.physical, &properties);
+        // Host-image-copy auto-off on NVIDIA (2.5): a real RTX 4070 SUPER boot lost the device (WRITE_INVALID)
+        // in 7 of 7 runs with host image copies, 0 of 2 without. The CPU write into a GENERAL image races the
+        // driver's mapping on NVIDIA; the staged copy path does not have the race. Off on NVIDIA unless the user
+        // forces it on (LEONIDA_HOST_IMAGE_COPY=1); LEONIDA_HOST_IMAGE_COPY=0 forces it off on any vendor.
+        // Every host-copy use is gated on host_transfer_, which requires copy_memory_to_image, so not adopting
+        // the entry points here turns the whole path off and the staged fallbacks take over.
+        static const int host_image_copy = [] {
+            const char* value = std::getenv("LEONIDA_HOST_IMAGE_COPY");
+            if (!value || !*value) return -1;  // unset: the vendor policy decides
+            // Off spellings: "0", "false", "off", "no" (any case). Anything else forces it on.
+            const auto off = [](const char* v, const char* word) {
+                for (std::size_t i = 0;; ++i) {
+                    const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(v[i])));
+                    const char b = word[i];
+                    if (a != b) return false;
+                    if (a == '\0') return true;
+                }
+            };
+            return (off(value, "0") || off(value, "false") || off(value, "off") || off(value, "no")) ? 0 : 1;
+        }();
+        if (host_image_copy == 0 ||
+            (host_image_copy < 0 && properties.properties.vendorID == 0x10DE)) {  // NVIDIA
+            std::fprintf(stderr, "[rt] d3d12: host image copies off (%s); using staging copies\n",
+                         host_image_copy == 0 ? "LEONIDA_HOST_IMAGE_COPY=0" : "NVIDIA policy");
+            return;
+        }
         std::vector<VkImageLayout> src(host.copySrcLayoutCount), dst(host.copyDstLayoutCount);
         host.pCopySrcLayouts = src.data();
         host.pCopyDstLayouts = dst.data();

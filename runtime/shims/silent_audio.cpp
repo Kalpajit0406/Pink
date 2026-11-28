@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
+#include "mmcss.h"
 #include <objbase.h>
 #include <mmreg.h>
 #include <mmdeviceapi.h>
@@ -201,6 +202,8 @@ public:
 private:
     static DWORD WINAPI run(void* self) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // MMCSS: the silent-audio clock thread must not starve when the render thread stalls (4.1).
+        const leonida::MmcssAudioThread mmcss;
         timeBeginPeriod(1);
         auto* t = static_cast<PeriodicThread*>(self);
         const DWORD period_ms = static_cast<DWORD>((t->period_hns_ + 9999) / 10000);

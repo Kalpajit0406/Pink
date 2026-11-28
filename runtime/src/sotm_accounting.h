@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -351,7 +352,6 @@ struct GovernorPreset {
     Preset preset;
     const char* name;
     const char* console_profile;
-    uint32_t texture_pool_mb;
     uint32_t staging_mb;
     uint32_t ring_mb;
 };
@@ -386,31 +386,55 @@ inline GovernorPreset detect_and_apply_governor() {
     case Preset::A:
         p.name = "A (16GB RAM / 4-6GB VRAM)";
         p.console_profile = "series-s";
-        p.texture_pool_mb = 2560;
         p.staging_mb = 64;
         p.ring_mb = 128;
         break;
     case Preset::B:
         p.name = "B (24GB RAM / 6GB VRAM - Primary Target)";
         p.console_profile = "series-s";
-        p.texture_pool_mb = 3584;
         p.staging_mb = 64;
         p.ring_mb = 128;
         break;
     case Preset::C:
         p.name = "C (32GB+ RAM / 8-12GB VRAM)";
         p.console_profile = "series-x";
-        p.texture_pool_mb = 5120;
         p.staging_mb = 128;
         p.ring_mb = 256;
         break;
     default:
         p.name = "B";
         p.console_profile = "series-s";
-        p.texture_pool_mb = 3584;
         p.staging_mb = 64;
         p.ring_mb = 128;
         break;
+    }
+    // The pool sizes above (2.5/3.5/5 GB) are advisory only: no consumer ever read texture_pool_mb, so the field
+    // is deleted rather than wired to a budget nothing enforces. The SOTM pressure tiers (sotm_budget.h) already
+    // cap the texture stream against the real VRAM budget.
+    //
+    // VRAM clamp: the RAM thresholds above can pick preset C (Series X profile) on a machine with 32 GB of RAM
+    // and only 6 GB of VRAM. The Governor runs before any device exists, so it cannot query the driver heap; it
+    // clamps on the configured VRAM budget instead (LEONIDA_MAX_VRAM_MB, which the shipped profiles set to the
+    // card's VRAM). Unset: no clamp, the RAM selection stands.
+    {
+        // getenv (not GetEnvironmentVariableA): this header also builds on Linux, where DWORD does not exist.
+        const char* vram_text = std::getenv("LEONIDA_MAX_VRAM_MB");
+        if (vram_text && *vram_text) {
+            const uint64_t max_vram_mb = std::strtoull(vram_text, nullptr, 10);
+            if (max_vram_mb && max_vram_mb <= 4096 && chosen > Preset::A) chosen = Preset::A;
+            else if (max_vram_mb && max_vram_mb <= 6144 && chosen > Preset::B) chosen = Preset::B;
+            if (chosen != p.preset) {
+                p.preset = chosen;
+                p.name = chosen == Preset::A ? "A (16GB RAM / 4-6GB VRAM)"
+                                             : "B (24GB RAM / 6GB VRAM - Primary Target)";
+                p.console_profile = "series-s";
+                p.staging_mb = 64;
+                p.ring_mb = 128;
+                std::fprintf(stderr,
+                             "[sotm] Memory Governor: preset clamped by LEONIDA_MAX_VRAM_MB=%llu to %s\n",
+                             static_cast<unsigned long long>(max_vram_mb), p.name);
+            }
+        }
     }
 
 #ifdef _WIN32

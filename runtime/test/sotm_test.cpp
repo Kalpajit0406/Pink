@@ -102,6 +102,15 @@ int main() {
     vb.local_usage = 2000ull << 20;
     assert(leonida::sotm::evaluate_pressure(vb, 15500ull << 20, bcfg) == leonida::sotm::PressureTier::OverBudget);
 
+    // Render-target reserve (2.3): the reserve is counted as used, so the tier rises before the live usage
+    // alone would move it. 2000 MB live is Normal on its own; with a 1888 MB reserve it is Elevated.
+    leonida::sotm::BudgetConfig rcfg = bcfg;
+    rcfg.rt_reserve_bytes = 1888ull << 20;
+    vb.local_usage = 2000ull << 20;
+    assert(leonida::sotm::evaluate_pressure(vb, 8000ull << 20, rcfg) == leonida::sotm::PressureTier::Elevated);
+    rcfg.rt_reserve_bytes = 0;
+    assert(leonida::sotm::evaluate_pressure(vb, 8000ull << 20, rcfg) == leonida::sotm::PressureTier::Normal);
+
     assert(leonida::sotm::choose_first_mip(4096, 4096, 13, leonida::sotm::PressureTier::Normal, 1024) == 2);
     assert(leonida::sotm::choose_first_mip(4096, 4096, 13, leonida::sotm::PressureTier::Elevated, 1024) == 3);
     assert(leonida::sotm::choose_first_mip(4096, 4096, 13, leonida::sotm::PressureTier::Critical, 1024) == 4);
@@ -112,18 +121,33 @@ int main() {
     const uintptr_t p3_addr = 0x200000000ULL;
     const uintptr_t p3_alias = p3_addr + (1ULL << 36);  // differs only in bit 36 (previous collision point)
     pt.record_provenance(p3_addr, 64 * 1024, 7, 0x1000, 0x1000, 1);
+    // (2.7) A page that was never uploaded may not be decommitted: can_decommit requires BothClean, and
+    // record_provenance alone does not make it so. Only the recorded upload does.
+    assert(!pt.can_decommit(p3_addr, p3_addr + 64 * 1024));
+    pt.mark_gpu_upload(p3_addr, 64 * 1024, 1);
     assert(pt.can_decommit(p3_addr, p3_addr + 64 * 1024));
     assert(!pt.can_decommit(p3_alias, p3_alias + 64 * 1024));
     pt.mark_device_only(p3_addr, p3_addr + 64 * 1024);
     assert(pt.is_device_only(p3_addr));
     assert(!pt.is_device_only(p3_alias));
-    assert(pt.recommit_on_fault(p3_addr, false));
+    assert(pt.recommit_on_fault(p3_addr, false));  // write fault: BothDirty, provenance kept
     assert(pt.get_page(p3_addr)->faultCount == 1);
     assert(pt.get_page(p3_addr)->cls != leonida::sotm::AllocClass::ColdShared);
+    assert(pt.get_page(p3_addr)->state == leonida::sotm::PageState::BothDirty);
+    assert(pt.get_provenance(p3_addr) != nullptr);  // (2.7) the fault no longer destroys the provenance
     pt.record_provenance(p3_addr, 64 * 1024, 7, 0x1000, 0x1000, 1);  // resets faultCount on fresh stream
+    assert(pt.get_page(p3_addr)->faultCount == 0);
+    pt.mark_gpu_upload(p3_addr, 64 * 1024, 2);
     pt.mark_device_only(p3_addr, p3_addr + 64 * 1024);
     assert(pt.recommit_on_fault(p3_addr, true));  // read fault pins permanently
     assert(pt.get_page(p3_addr)->cls == leonida::sotm::AllocClass::ColdShared);
+    assert(pt.get_page(p3_addr)->state == leonida::sotm::PageState::EvictedRestreamable);
+    assert(pt.get_provenance(p3_addr) != nullptr);
+    assert(!pt.can_decommit(p3_addr, p3_addr + 64 * 1024));
+    // (2.7) A re-stream does not defeat the ColdShared hysteresis: the class and the fault history survive it.
+    pt.record_provenance(p3_addr, 64 * 1024, 7, 0x1000, 0x1000, 1);
+    assert(pt.get_page(p3_addr)->cls == leonida::sotm::AllocClass::ColdShared);
+    assert(pt.get_page(p3_addr)->faultCount == 3);
     assert(!pt.can_decommit(p3_addr, p3_addr + 64 * 1024));
     pt.invalidate_range(p3_addr, 64 * 1024);
     assert(!pt.is_device_only(p3_addr));
