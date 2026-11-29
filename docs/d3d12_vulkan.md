@@ -3885,6 +3885,17 @@ will forward to. The queue-side calls ignore which queue they came on (one `VkQu
   timer, not the display's real scan), so on a real display the tear position is whatever the driver does at that
   moment. What is checked is that the immediate mode is chosen and presented with 0 VUIDs in our runs with `LEONIDA_VK_VALIDATION=1`; no scan-out
   or tearing was observed.
+- *Present wait* (`VK_KHR_present_wait` + `VK_KHR_present_id`, both extensions and both features required, device
+  creation only): every present carries a strictly increasing id for its swapchain, and a dedicated thread waits
+  (bounded 100 ms) for each id to be shown and feeds the real time to the pacer (`FramePacer::note_presented`), so
+  pacing tracks the display instead of the CPU vblank model — the model grid is nudged by a damped quarter of the
+  measured error, at most 1 ms per ack. A vsync swapchain also uses `VK_KHR_present_mode_fifo_latest_ready` when
+  the device enabled its feature (a surface listing the mode is not enough: the spec requires the feature).
+  `LEONIDA_PRESENT_WAIT=0` disables the waiter and the id attachment; the pacer then keeps its CPU model. The
+  swapchain's base mode is never IMMEDIATE under `LEONIDA_PRESENT_NO_TEAR=1` (MAILBOX, else FIFO), including for
+  unpaced presents, and the same flag keeps a DXGI chain FIFO. One line per swapchain logs the surface's modes and
+  the chosen base and tear modes; the pacing summary reports the real present intervals (`real_samples`,
+  `real_mean_us`, `real_drift_us`).
 - *Tokens*: what the console does with a null, repeated or out-of-order token is **unmeasured**, and a title that
   presents a loading screen with `Token = 0`, presents again with one token, or presents from a render thread out of
   order must not freeze. So those are presented anyway and logged once per kind; only a token that was never handed

@@ -2353,6 +2353,10 @@ int compare_feature_options(ID3D12Device* ours, const rt::d3d12::VulkanDeviceInf
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
     D3D12_FEATURE_DATA_D3D12_OPTIONS9 o9{};
+    static_assert(sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10) == 8,
+                  "OPTIONS10 is two BOOLs (VariableRateShadingSumCombinerSupported, "
+                  "MeshShaderPerPrimitiveShadingRateSupported)");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS10 o10{};
     D3D12_FEATURE_DATA_D3D12_OPTIONS11 o11{};
     D3D12_FEATURE_DATA_D3D12_OPTIONS13 o13{};
     D3D12_FEATURE_DATA_D3D12_OPTIONS14 o14{};
@@ -2369,6 +2373,7 @@ int compare_feature_options(ID3D12Device* ours, const rt::d3d12::VulkanDeviceInf
     query_ours(std::pair{"OPTIONS5", D3D12_FEATURE_D3D12_OPTIONS5}, o5);
     query_ours(std::pair{"OPTIONS7", D3D12_FEATURE_D3D12_OPTIONS7}, o7);
     query_ours(std::pair{"OPTIONS9", D3D12_FEATURE_D3D12_OPTIONS9}, o9);
+    query_ours(std::pair{"OPTIONS10", D3D12_FEATURE_D3D12_OPTIONS10}, o10);
     query_ours(std::pair{"OPTIONS11", D3D12_FEATURE_D3D12_OPTIONS11}, o11);
     query_ours(std::pair{"OPTIONS13", D3D12_FEATURE_D3D12_OPTIONS13}, o13);
     query_ours(std::pair{"OPTIONS14", D3D12_FEATURE_D3D12_OPTIONS14}, o14);
@@ -2445,6 +2450,8 @@ int compare_feature_options(ID3D12Device* ours, const rt::d3d12::VulkanDeviceInf
         o9.DerivativesInMeshAndAmplificationShadersSupported ||
         o9.WaveMMATier != D3D12_WAVE_MMA_TIER_NOT_SUPPORTED)
         fail("OPTIONS9 unexpected support");
+    if (o10.VariableRateShadingSumCombinerSupported || o10.MeshShaderPerPrimitiveShadingRateSupported)
+        fail("OPTIONS10 unexpected support");
     if (o11.AtomicInt64OnDescriptorHeapResourceSupported) fail("OPTIONS11 unexpected support");
     if (o13.UnrestrictedBufferTextureCopyPitchSupported || o13.UnrestrictedVertexElementAlignmentSupported ||
         o13.InvertedViewportHeightFlipsYSupported || o13.InvertedViewportDepthFlipsZSupported ||

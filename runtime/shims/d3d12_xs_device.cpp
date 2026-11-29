@@ -2136,11 +2136,12 @@ const XboxQueueSlotRoutes& xbox_queue_slot_routes() {
     return routes;
 }
 // LEONIDA_SLOT31_ASYNC=1 (for runs that only need the title to go on): queue slot 31 signals the queue, hands a
-// copy of the batches to one worker thread and returns; the worker waits for that signal and maps, in call order. The
-// caller (the title's streaming of its GPU pool) no longer waits for the mapping: after the load it spent 2.4-4.0 s of
-// every 10 s in it (speed-23), and the title's render thread waited on it. Copies of the GPU-only window made before
-// the worker gets there read the old pages: wrong pixels for a moment (each mapping change is journalled, so they are
-// copied again after it).
+// copy of the batches to one worker thread and returns once that worker has mapped them (B1); the worker waits for
+// that signal and maps, in call order. The mapping itself still runs off the title's thread — the synchronous path
+// spent 2.4-4.0 s of every 10 s in it after the load (speed-23) — but the caller no longer proceeds while the
+// remap is still in flight: a copy or a dispatch that ran in that window read the old pages, or a placeholder,
+// and the culling compute that follows reads the stale indices that came from it. (Each mapping change is
+// journalled, so copies made before the worker got there are copied again after it.)
 bool slot31_async() {
     static const bool on = [] {
         const char* v = std::getenv("LEONIDA_SLOT31_ASYNC");
@@ -2153,6 +2154,7 @@ struct AsyncMapping {
     CopyPageMappingsHook map;
     ID3D12Fence* fence = nullptr;
     std::uint64_t value = 0;
+    std::uint64_t seq = 0;  // (B1) set by push(): the worker records this job's outcome under it
     std::vector<xmem::PageBatch> batches;
     std::vector<std::vector<xmem::PageRange>> ranges;
     std::uintptr_t pool;
@@ -2165,6 +2167,14 @@ struct AsyncMapper {
     std::deque<AsyncMapping> jobs;
     bool started = false;
     std::uint64_t done = 0, failed = 0;
+    std::condition_variable mapped_wake;
+    // (B1) Monotonic completion epoch for wait_mapped(): the 10 s stats below reset
+    // done/failed, so the wait needs counters that never reset. Jobs complete in order.
+    std::uint64_t seq_enqueued = 0, seq_mapped = 0;
+    // (B1) Per-job outcomes for the waiters: (seq, failure HRESULT) for jobs that did
+    // not map. A failed seq is erased when its waiter reads it — each seq has exactly
+    // one waiter (the async arm) — so this stays bounded by the in-flight jobs.
+    std::vector<std::pair<std::uint64_t, HRESULT>> failed_jobs;
     std::chrono::steady_clock::duration wait{}, map{};
     std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
 
@@ -2180,40 +2190,117 @@ struct AsyncMapper {
             }
             const auto t0 = clock::now();
             HRESULT hr = job.fence->SetEventOnCompletion(job.value, nullptr);
+            // (B1) The sync path returns DXGI_ERROR_DEVICE_REMOVED when the fence reads
+            // UINT64_MAX after the wait; mirror it here, before the fence is released.
+            if (SUCCEEDED(hr) && job.fence->GetCompletedValue() == UINT64_MAX) hr = DXGI_ERROR_DEVICE_REMOVED;
             job.fence->Release();  // the reference the call took for this job: the queue may be gone by now
             const auto t1 = clock::now();
-            bool ok = SUCCEEDED(hr) &&
-                      job.map(std::uint32_t(job.batches.size()), job.batches.data(), job.pool, job.pages, job.flags);
-            const auto t2 = clock::now();
-            std::lock_guard lock(mutex);
-            ++done;
-            failed += !ok;
-            wait += t1 - t0;
-            map += t2 - t1;
-            if (!ok && failed <= 8)
-                std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31 (async): a batch could not be mapped (hr 0x%08x, "
-                                     "error %lu)\n", unsigned(hr), GetLastError());
-            if (t2 - since >= std::chrono::seconds(10)) {
-                const auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
-                std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31 (async worker): %llu calls mapped in %.0f s "
-                                     "(%llu failed): %.1f ms waiting for the queue, %.1f ms mapping; %zu queued\n",
-                             static_cast<unsigned long long>(done), std::chrono::duration<double>(t2 - since).count(),
-                             static_cast<unsigned long long>(failed), ms(wait), ms(map), jobs.size());
-                done = failed = 0;
-                wait = map = {};
-                since = t2;
+            // (B1) The map runs only after the fence wait, as before — but its failure is
+            // now the job's outcome (the sync path returns it the same way), not just a
+            // count: wait_mapped() returns it to the call.
+            if (SUCCEEDED(hr) && !job.map(std::uint32_t(job.batches.size()), job.batches.data(), job.pool,
+                                           job.pages, job.flags)) {
+                const DWORD error = GetLastError();
+                hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
             }
+            const bool ok = SUCCEEDED(hr);
+            const auto t2 = clock::now();
+            {
+                std::lock_guard lock(mutex);
+                ++done;
+                ++seq_mapped;  // (B1) never reset: the wait below counts on it
+                if (!ok) failed_jobs.emplace_back(job.seq, hr);  // (B1) the waiter's outcome
+                failed += !ok;
+                wait += t1 - t0;
+                map += t2 - t1;
+                if (!ok && failed <= 8)
+                    std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31 (async): a batch could not be mapped (hr 0x%08x, "
+                                         "error %lu)\n", unsigned(hr), GetLastError());
+                if (t2 - since >= std::chrono::seconds(10)) {
+                    const auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                    std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31 (async worker): %llu calls mapped in %.0f s "
+                                         "(%llu failed): %.1f ms waiting for the queue, %.1f ms mapping; %zu queued\n",
+                                 static_cast<unsigned long long>(done), std::chrono::duration<double>(t2 - since).count(),
+                                 static_cast<unsigned long long>(failed), ms(wait), ms(map), jobs.size());
+                    done = failed = 0;
+                    wait = map = {};
+                    since = t2;
+                }
+            }
+            // (B1) Notified after the lock is released, so a waiter that wakes sees the
+            // new epoch and its outcome; the predicate-based wait cannot lose it.
+            mapped_wake.notify_all();
         }
     }
 
-    void push(AsyncMapping job) {
-        std::lock_guard lock(mutex);
-        jobs.push_back(std::move(job));
-        if (!started) {
-            started = true;
-            std::thread([this] { run(); }).detach();
+    // Returns the batch's sequence number (jobs complete in order).
+    std::uint64_t push(AsyncMapping job) {
+        std::uint64_t seq = 0;
+        {
+            std::lock_guard lock(mutex);
+            seq = ++seq_enqueued;
+            job.seq = seq;  // (B1) the worker records this job's outcome under it
+            jobs.push_back(std::move(job));
+            if (!started) {
+                started = true;
+                std::thread([this] { run(); }).detach();
+            }
         }
         wake.notify_one();
+        return seq;
+    }
+
+    // (B1) Wait until the worker has mapped job `seq` (jobs complete in order),
+    // and return its outcome: S_OK, or the worker's failure (the fence wait's
+    // HRESULT, DXGI_ERROR_DEVICE_REMOVED on a lost device, or the map's
+    // HRESULT_FROM_WIN32/E_FAIL — the same failures the synchronous path returns).
+    // Unbounded, like the synchronous path: the caller must not proceed until the
+    // remap has landed — a copy or dispatch made before it reads the old page, or
+    // a placeholder, and the culling compute that follows reads the stale indices
+    // that came from it. The 120 s hang watchdog bounds a worker stuck behind a
+    // hung GPU (only when LEONIDA_HANG_EXIT_S is set; boot.ps1 sets 120). Logs
+    // loudly (first after 1 s, then every 10 s) so a stalled mapper is visible
+    // instead of silent.
+    HRESULT wait_mapped(std::uint64_t seq) {
+        using clock = std::chrono::steady_clock;
+        HRESULT result = S_OK;
+        {
+            std::unique_lock lock(mutex);
+            const auto start = clock::now();
+            auto logged = start - std::chrono::seconds(10);
+            while (seq_mapped < seq) {
+                if (mapped_wake.wait_for(lock, std::chrono::seconds(1), [&] { return seq_mapped >= seq; }))
+                    break;
+                const auto now = clock::now();
+                if (now - logged < std::chrono::seconds(10)) continue;
+                logged = now;
+                std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31 (async): still waiting for batch %llu to map "
+                                     "after %.0f s (%llu mapped, %zu queued)\n",
+                             static_cast<unsigned long long>(seq),
+                             std::chrono::duration<double>(now - start).count(),
+                             static_cast<unsigned long long>(seq_mapped), jobs.size());
+            }
+            // (B1) The outcome of THIS batch: a failed seq is recorded once, and
+            // erased when its waiter reads it — each seq has exactly one waiter
+            // (the async arm), so the record stays bounded by the in-flight jobs.
+            if (const auto it = std::find_if(failed_jobs.begin(), failed_jobs.end(),
+                                             [&](const auto& entry) { return entry.first == seq; });
+                it != failed_jobs.end()) {
+                result = it->second;
+                failed_jobs.erase(it);
+            }
+        }
+        if (FAILED(result)) {
+            // Loud, throttled (first, then powers of two): a persistent failure must
+            // stay visible without flooding the log one line per call.
+            static std::atomic<unsigned> logged_failed_waits{0};
+            const unsigned n = logged_failed_waits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n == 1 || (n & (n - 1)) == 0)
+                std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31 (async): batch %llu failed to map (hr 0x%08x, "
+                                     "%u failed waits so far): the call returns that failure instead of S_OK\n",
+                             static_cast<unsigned long long>(seq), static_cast<unsigned>(result), n);
+        }
+        return result;
     }
 };
 
@@ -2305,9 +2392,9 @@ bool copy_page_mappings_default(std::uint32_t count, const xmem::PageBatch* batc
 //   call return before the remap, as on the console; an error is logged and counted then, not returned.
 // With LEONIDA_LIST_VALUES=0 (no gates), without the value fences or the list-value threads, or when the queue's Wait
 // for the remap cannot be submitted, the call waits for the earlier work, however long, as it did before.
-// With LEONIDA_SLOT31_ASYNC=1 neither: the call signals the queue map fence and returns, and the async worker
-// maps once the GPU passes it (slot31_async), in call order. The remap runs xmem's copy_page_mappings
-// (g_copy_page_mappings) on every path, deferred or not.
+// With LEONIDA_SLOT31_ASYNC=1 neither the bounded wait nor the gate: the call signals the queue map fence, hands
+// the batches to the async worker, and waits for that worker to map them before returning (B1). The remap runs
+// xmem's copy_page_mappings (g_copy_page_mappings) on every path, deferred or not.
 HRESULT queue_copy_page_mappings(ChildProxy* self, UINT count, const xmem::PageBatch* batches,
                                  std::uintptr_t pool, UINT pages, UINT flags) {
     auto map = g_copy_page_mappings.load(std::memory_order_acquire);
@@ -2421,8 +2508,16 @@ HRESULT queue_copy_page_mappings(ChildProxy* self, UINT count, const xmem::PageB
                 job.batches[b].ranges = job.ranges[b].data();
             }
             fence->AddRef();  // the worker releases it: destroy_child releases the queue's own reference
-            async_mapper().push(std::move(job));
-            return S_OK;
+            const std::uint64_t seq = async_mapper().push(std::move(job));
+            // (B1) The batch must be mapped before this call returns. Until the worker
+            // gets there, the title's own reads and the runtime's copies of the window see
+            // the old pages — or a placeholder — and the culling compute that follows reads
+            // the stale indices that came from them, which is the race that faulted the
+            // device in runs 129-132. The worker signals nothing on completion, so wait
+            // for its epoch here, and return the worker's failure (like the synchronous
+            // path) instead of S_OK. Same stall shape as the synchronous path below
+            // (both wait behind the queue's earlier work); the hang watchdog bounds it.
+            return async_mapper().wait_mapped(seq);
         }
         if (SUCCEEDED(hr)) hr = fence->SetEventOnCompletion(value, nullptr);
         if (SUCCEEDED(hr) && fence->GetCompletedValue() == UINT64_MAX) hr = DXGI_ERROR_DEVICE_REMOVED;
@@ -3007,7 +3102,7 @@ void upload_on_present(DeviceProxy* device, void* real_queue) {
     auto* queue = static_cast<ID3D12CommandQueue*>(real_queue);
     queue->Signal(arena->fence, seq);
     upload_recycle_completed(arena);
-    const std::size_t ring_cap = static_cast<std::size_t>(leonida::sotm::budget_config().ring_bytes);
+    const std::size_t ring_cap = static_cast<std::size_t>(leonida::sotm::effective_ring_bytes());
     if (arena->total_bytes > ring_cap) {
         UploadChunk** link = &arena->chunks;
         while (*link && arena->total_bytes > ring_cap) {
