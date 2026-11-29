@@ -2407,7 +2407,54 @@ class Resource;
 struct DeviceState;
 // `why`, when given, says what refused a T#: the first refusals are logged with their words (scan_console_slots).
 TitleImage bind_title_image(DeviceState& device, const leonida::gfx10::ImageWords& words, const char** why = nullptr);
-struct TitleTexture;  // a texture the title keeps in its own memory (TitleTexture, after Resource)
+// A texture the title keeps in its own memory (gfxres notes, section 5): asset and UI textures it reads from its
+// archives straight into that memory in the console's tiled layout and names only through device slot 70 views
+// (resource words with the explicit XG Layout, view words, the address), and slot-133 textures it fills itself,
+// through XG copies into the memory or the pointer Map gives it. The PC GPU cannot sample the console layout, so each
+// has an image filled from the memory by detiling it with the layout of the slot-70 resource words (XG,
+// xg_xs_layout.h), and filled again when the bytes change (Device::refresh_title_textures). Textures the GPU writes
+// (render targets, depth, unordered access) are never filled from memory. The approach is five-star-recomp's
+// (docs/gpu-resources.md "Textures", GpuTextures.cs / GpuTextureUploader.cs, GPL-3.0-or-later): a registry by
+// address, refreshed at every slot-70 view and once a frame for textures the title maps.
+struct TitleTexture {
+    std::uint64_t address = 0;              // the GPU address the title names it by
+    std::uint64_t cpu = 0;                  // where the CPU reads its bytes (title_gpu_views::to_cpu)
+    std::array<std::uint32_t, 14> desc{};   // the console resource words the layout was built from
+    rt::xg_xs::Texture layout{};            // valid when layout_known
+    bool layout_known = false;
+    bool layout_guessed = false;            // a slot-133 texture's own description (Layout 0), no slot-70 view yet
+    bool layout_from_xg = false;            // the title's XG computer of its shape (title_xg_layout)
+    std::chrono::steady_clock::time_point view_checked{};  // refresh_title_texture's last look (a view's), throttled
+    Resource* resource = nullptr;
+    // Snapshot at registration. A diagnostic census then need not fault in each Resource to count its image memory.
+    VkDeviceSize backing_bytes = 0, unbound_bytes = 0;
+    bool device_local = false;
+    void set_resource(Resource* r);  // defined below, after Resource is complete
+    bool owned = false;                     // made here for slot-70 views (a reference is held); else slot 133's
+    bool attachment_4k = false;             // slot 133: 3840x2160 color or depth attachment
+    bool gpu_written = false;               // render target, depth or unordered access: never filled
+    bool mapped = false;                    // a slot-133 texture the title mapped: checked before submissions
+    bool stale = false;                     // changed bytes not uploaded yet (budget, or no host copy then)
+    leonida::TextureReadability memory;     // protected by title_texture_mutex
+    std::vector<DXGI_FORMAT> formats;       // owned: the image's format and castable view formats
+    std::uint64_t hash = 0;                 // hash_guarded (sampled) of the bytes the image was last filled from
+    bool hashed = false;
+    // A mapped texture up to 4 MiB is also hashed in full, every few passes: the title writes into it in small
+    // pieces (a glyph in a font cache, measured: Map once, many writes, no Unmap between them) that the sampling hash
+    // misses. Video planes, rewritten whole every frame, are caught by the sampled one first.
+    std::uint64_t full_hash = 0;
+    bool full_hashed = false;
+    bool every_byte() const { return mapped && (async_texture_refresh() || layout.layout.size <= (4u << 20)); }
+    std::uint32_t first_mip = 0;
+    bool handed_off = false;
+    std::uint64_t last_used_ms = 0;
+    // Round 3 cluster C (#10): steady-clock milliseconds at registration,
+    // for the upload-ahead picker ("created <1 s ago"). Set in
+    // register_title_texture; never reset (a re-registered texture is a
+    // new candidate only if it was never asked for an upload).
+    std::uint64_t created_ms = 0;
+    std::uint64_t fills = 0;
+};
 
 // The first refused T#s of each reason, with where they sit in the heap and their words, and counts of the
 // distinct slots refused overall and per reason (a slot is scanned again every pass over the heap).
@@ -14105,59 +14152,15 @@ private:
     std::shared_ptr<ShaderCacheStore> store_;
 };
 
-// A texture the title keeps in its own memory (gfxres notes, section 5): asset and UI textures it reads from its
-// archives straight into that memory in the console's tiled layout and names only through device slot 70 views
-// (resource words with the explicit XG Layout, view words, the address), and slot-133 textures it fills itself,
-// through XG copies into the memory or the pointer Map gives it. The PC GPU cannot sample the console layout, so each
-// has an image filled from the memory by detiling it with the layout of the slot-70 resource words (XG,
-// xg_xs_layout.h), and filled again when the bytes change (Device::refresh_title_textures). Textures the GPU writes
-// (render targets, depth, unordered access) are never filled from memory. The approach is five-star-recomp's
-// (docs/gpu-resources.md "Textures", GpuTextures.cs / GpuTextureUploader.cs, GPL-3.0-or-later): a registry by
-// address, refreshed at every slot-70 view and once a frame for textures the title maps.
-struct TitleTexture {
-    std::uint64_t address = 0;              // the GPU address the title names it by
-    std::uint64_t cpu = 0;                  // where the CPU reads its bytes (title_gpu_views::to_cpu)
-    std::array<std::uint32_t, 14> desc{};   // the console resource words the layout was built from
-    rt::xg_xs::Texture layout{};            // valid when layout_known
-    bool layout_known = false;
-    bool layout_guessed = false;            // a slot-133 texture's own description (Layout 0), no slot-70 view yet
-    bool layout_from_xg = false;            // the title's XG computer of its shape (title_xg_layout)
-    std::chrono::steady_clock::time_point view_checked{};  // refresh_title_texture's last look (a view's), throttled
-    Resource* resource = nullptr;
-    // Snapshot at registration. A diagnostic census then need not fault in each Resource to count its image memory.
-    VkDeviceSize backing_bytes = 0, unbound_bytes = 0;
-    bool device_local = false;
-    void set_resource(Resource* r) {
-        resource = r;
-        backing_bytes = r->image_backing_bytes();
-        unbound_bytes = r->unbound_bytes();
-        device_local = (r->memory_flags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-    }
-    bool owned = false;                     // made here for slot-70 views (a reference is held); else slot 133's
-    bool attachment_4k = false;             // slot 133: 3840x2160 color or depth attachment
-    bool gpu_written = false;               // render target, depth or unordered access: never filled
-    bool mapped = false;                    // a slot-133 texture the title mapped: checked before submissions
-    bool stale = false;                     // changed bytes not uploaded yet (budget, or no host copy then)
-    leonida::TextureReadability memory;     // protected by title_texture_mutex
-    std::vector<DXGI_FORMAT> formats;       // owned: the image's format and castable view formats
-    std::uint64_t hash = 0;                 // hash_guarded (sampled) of the bytes the image was last filled from
-    bool hashed = false;
-    // A mapped texture up to 4 MiB is also hashed in full, every few passes: the title writes into it in small
-    // pieces (a glyph in a font cache, measured: Map once, many writes, no Unmap between them) that the sampling hash
-    // misses. Video planes, rewritten whole every frame, are caught by the sampled one first.
-    std::uint64_t full_hash = 0;
-    bool full_hashed = false;
-    bool every_byte() const { return mapped && (async_texture_refresh() || layout.layout.size <= (4u << 20)); }
-    std::uint32_t first_mip = 0;
-    bool handed_off = false;
-    std::uint64_t last_used_ms = 0;
-    // Round 3 cluster C (#10): steady-clock milliseconds at registration,
-    // for the upload-ahead picker ("created <1 s ago"). Set in
-    // register_title_texture; never reset (a re-registered texture is a
-    // new candidate only if it was never asked for an upload).
-    std::uint64_t created_ms = 0;
-    std::uint64_t fills = 0;
-};
+// TitleTexture moved up (next to its old forward declaration) so the texback
+// census sees the complete type; set_resource stays here, after Resource is
+// complete, because it calls Resource methods.
+void TitleTexture::set_resource(Resource* r) {
+    resource = r;
+    backing_bytes = r->image_backing_bytes();
+    unbound_bytes = r->unbound_bytes();
+    device_local = (r->memory_flags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+}
 
 // The layout of a slot-133 texture as the title's own XG computer for its shape says (title_xg_layouts): how the title
 // lays out what it writes through Map. False when the title made none, or its layout does not fit the image.
@@ -24371,7 +24374,7 @@ int precompile_graphics_pipelines(const PrecompileOptions& options) {
         desc.RasterizerState.MultisampleEnable = record->multisample_enable;
         desc.RasterizerState.AntialiasedLineEnable = record->antialiased_line_enable;
         desc.RasterizerState.ForcedSampleCount = record->forced_sample_count;
-        desc.RasterizerState.ConservativeRaster = static_cast<D3D12_CONSERVATIVE_RASTERIZATION_TIER>(record->conservative_raster);
+        desc.RasterizerState.ConservativeRaster = static_cast<D3D12_CONSERVATIVE_RASTERIZATION_MODE>(record->conservative_raster);
         desc.BlendState.AlphaToCoverageEnable = record->alpha_to_coverage;
         desc.BlendState.IndependentBlendEnable = record->independent_blend;
         for (std::size_t i = 0; i < record->blends.size(); ++i) {
