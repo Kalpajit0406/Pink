@@ -1,0 +1,17 @@
+# pink-settings.txt — saved settings (cluster E, round 3).
+#
+# One KEY=VALUE per line, `#` comments, blank lines ignored. Read by
+# scripts/windows-boot/boot.ps1; saved settings win over launcher defaults
+# (launcher_config.json profile) and over boot.ps1's built-in defaults, and
+# lose only to explicit operator overrides (boot.ps1 -SetEnv / KEY=VALUE).
+# The in-game menu is DEFERRED — this file is edited by hand or by the
+# launcher for now. See scripts/pink-config.py --dump for the resolved
+# config ("which settings was that run on?").
+#
+# Live-togglable items (read fresh each run; no restart of the launcher
+# needed, only a new run):
+# LEONIDA_AMBIENT=0.8
+# LEONIDA_AMBIENT_CHROMA_SCRUB=1
+# LEONIDA_EARLY_DEPTH=1
+# LEONIDA_TEXTURE_NO_WAIT=1
+# LEONIDA_MOVIE_GATE=0

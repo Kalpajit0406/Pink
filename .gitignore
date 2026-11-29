@@ -53,3 +53,6 @@ scratch/
 .vscode/
 gta6rt_symbols.txt
 
+# Round 3: vendor SDKs fetched by the user (never committed).
+nvidia-sdk/
+fidelityfx-sdk/

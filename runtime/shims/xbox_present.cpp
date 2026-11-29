@@ -5,6 +5,7 @@
 #include "d3d12_xs_device.h"
 
 #include "../src/vulkan_present.h"
+#include "../src/ab_harness.h"
 
 #include <atomic>
 #include <cerrno>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace rt::d3d12 {
 
@@ -203,7 +205,17 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
                                    const XboxPresentParameters* params) {
     // One trace line per present, whatever path the call takes out of present_x: the queue proxy's PresentX slot is
     // past the PC chain, so nothing else records it, and a frame loop's presents could not be counted from a trace.
-    return d3d12_trace::result("XboxPresentation::PresentX", present_x(plane_count, planes, params));
+    const HRESULT result = present_x(plane_count, planes, params);
+    // Round 3, cluster E: A/B harness phase timing. `draws` is the cumulative presented count: Pink has no
+    // separate drawn counter, so presents_ (successful presents, blank ones included) stands in; the phase
+    // frame-time statistics are the signal, draws/frame sits near 1. No-op when LEONIDA_AB is unset.
+    if (SUCCEEDED(result)) {
+        if (leonida::ab::Harness* harness = leonida::ab::harness()) {
+            const std::string line = harness->note_presented(presents());
+            if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+        }
+    }
+    return d3d12_trace::result("XboxPresentation::PresentX", result);
 }
 
 // LOCAL DIAGNOSTIC (LEONIDA_LOCAL_DIAGNOSTICS=1): which check refuses PresentX, with its HRESULT.

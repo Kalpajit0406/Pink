@@ -11,8 +11,8 @@
 //
 // The gate order is deliberate: history first (a generated frame from a stale or reset history
 // is a wrong frame, not a skipped one), then pressure (a generated frame is never worth pushing
-// a Critical machine over budget), then shaders. A frame that fails any gate is SKIPPED, never
-// approximated: the real frame presents on its own, and the next real frame is the next chance.
+// a Critical machine over budget), then the movie gate (no generated frames during a cutscene),
+// then shaders. A frame that fails any gate is SKIPPED, never approximated: the real frame presents on its own, and the next real frame is the next chance.
 //
 // Memory: the history the interpolation needs is ~60-90 MB of frame-sized buffers (the previous
 // color/depth/motion-vector pair plus the optical-flow pyramid). That memory does NOT come from
@@ -30,6 +30,7 @@
 #include <cstdint>
 
 #include "ffx_frame_capture.h"
+#include "fg_movie_gate.h"
 #include "sotm_budget.h"
 
 namespace leonida {
@@ -39,7 +40,7 @@ namespace leonida {
 // present path — the counters are atomics because the HUD reads them from its own thread.
 class FfxFramegen {
 public:
-    enum class Decision { Generate, NoHistory, Reset, Pressure, ShadersMissing };
+    enum class Decision { Generate, NoHistory, Reset, Pressure, ShadersMissing, Movie };
 
     explicit FfxFramegen(FfxFrameCapture& capture = ffx_frame_capture()) : capture_(capture) {}
 
@@ -57,15 +58,22 @@ public:
     }
 
     // The gates, in order. ShadersMissing is the terminal state until the backend registers
-    // compiled pipelines with set_shaders_ready(true); a stage that returned Generate without
-    // them would be lying about the feature.
+    // compiled pipelines with set_shaders_ready(true) — or the FidelityFX SDK backend registers
+    // its context with set_sdk_ready(true) (round 3, cluster D, #8: the SDK route replaces the
+    // hand-written 18-pass backend, so either backend satisfies the gate). A stage that
+    // returned Generate without either would be lying about the feature.
     Decision decide(sotm::PressureTier tier) const {
         FfxUpscaleFrame latest;
         if (!capture_.latest(latest)) return Decision::NoHistory;
         if (latest.reset) return Decision::Reset;
         if (!history_ready()) return Decision::NoHistory;
         if (tier == sotm::PressureTier::Critical || tier == sotm::PressureTier::OverBudget) return Decision::Pressure;
-        if (!shaders_ready_.load(std::memory_order_relaxed)) return Decision::ShadersMissing;
+        // Round 3, cluster E: no generated frames while a movie/cutscene plays (LEONIDA_MOVIE_GATE=0
+        // disables the gate). The presenter side (set_movie_playing) is NOT wired yet: no movie/cutscene
+        // state exists in the presenter to call it from, so the gate reads "not playing" until that lands.
+        if (!leonida::fg_movie_gate::should_generate_frames()) return Decision::Movie;
+        if (!shaders_ready_.load(std::memory_order_relaxed) && !sdk_ready_.load(std::memory_order_relaxed))
+            return Decision::ShadersMissing;
         return Decision::Generate;
     }
 
@@ -78,6 +86,7 @@ public:
             case Decision::NoHistory: skipped_no_history_.fetch_add(1, std::memory_order_relaxed); break;
             case Decision::Reset: skipped_reset_.fetch_add(1, std::memory_order_relaxed); break;
             case Decision::Pressure: skipped_pressure_.fetch_add(1, std::memory_order_relaxed); break;
+            case Decision::Movie: skipped_movie_.fetch_add(1, std::memory_order_relaxed); break;
             case Decision::ShadersMissing: skipped_shaders_.fetch_add(1, std::memory_order_relaxed); break;
         }
         return decision;
@@ -88,11 +97,21 @@ public:
     void set_shaders_ready(bool ready) { shaders_ready_.store(ready, std::memory_order_relaxed); }
     bool shaders_ready() const { return shaders_ready_.load(std::memory_order_relaxed); }
 
+    // Called by the SDK integration (runtime/src/fsr_fg.h, FsrFgSdk) once its FG context is
+    // created and its first PrepareV2 inputs are valid. The FsrFgSdk instance itself is owned
+    // by the presenter that wires the swapchain context, not by this stage — this flag is the
+    // only coupling, so the stage never dispatches against a context it does not own. Until
+    // the swapchain-context wiring exists, set_sdk_ready(true) is never called and the SDK
+    // path stays off even with LEONIDA_FSR_FRAMEGEN=1. Defaults false.
+    void set_sdk_ready(bool ready) { sdk_ready_.store(ready, std::memory_order_relaxed); }
+    bool sdk_ready() const { return sdk_ready_.load(std::memory_order_relaxed); }
+
     struct Counters {
         std::uint64_t generated = 0;
         std::uint64_t skipped_no_history = 0;
         std::uint64_t skipped_reset = 0;
         std::uint64_t skipped_pressure = 0;
+        std::uint64_t skipped_movie = 0;
         std::uint64_t skipped_shaders = 0;
     };
 
@@ -102,22 +121,25 @@ public:
         out.skipped_no_history = skipped_no_history_.load(std::memory_order_relaxed);
         out.skipped_reset = skipped_reset_.load(std::memory_order_relaxed);
         out.skipped_pressure = skipped_pressure_.load(std::memory_order_relaxed);
+        out.skipped_movie = skipped_movie_.load(std::memory_order_relaxed);
         out.skipped_shaders = skipped_shaders_.load(std::memory_order_relaxed);
         return out;
     }
 
     std::uint64_t skipped_total() const {
         const Counters c = counters();
-        return c.skipped_no_history + c.skipped_reset + c.skipped_pressure + c.skipped_shaders;
+        return c.skipped_no_history + c.skipped_reset + c.skipped_pressure + c.skipped_movie + c.skipped_shaders;
     }
 
 private:
     FfxFrameCapture& capture_;
     std::atomic<bool> shaders_ready_{false};
+    std::atomic<bool> sdk_ready_{false};  // round 3 #8: the SDK FG context is ready
     std::atomic<std::uint64_t> generated_{0};
     std::atomic<std::uint64_t> skipped_no_history_{0};
     std::atomic<std::uint64_t> skipped_reset_{0};
     std::atomic<std::uint64_t> skipped_pressure_{0};
+    std::atomic<std::uint64_t> skipped_movie_{0};
     std::atomic<std::uint64_t> skipped_shaders_{0};
 };
 

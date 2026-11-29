@@ -1,0 +1,11 @@
+#!/bin/sh
+# Pre-commit hook: asset policy + game-data magics (cluster E, round 3).
+# Installed by: python -I scripts/policy_check.py --fix-hook
+# Runs on staged files only; fails the commit on the first violation.
+set -e
+root="$(git rev-parse --show-toplevel)"
+staged="$(git diff --cached --name-only --diff-filter=ACM)"
+if [ -z "$staged" ]; then exit 0; fi
+# shellcheck disable=SC2086
+python -I "$root/scripts/policy_check.py" --check-file $staged
+python -I "$root/scripts/check_no_game_data.py" $staged

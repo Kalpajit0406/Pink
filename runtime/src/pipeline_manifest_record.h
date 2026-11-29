@@ -137,6 +137,16 @@ struct RecordedPipeline {
     uint32_t strip_cut = 0;  // D3D12_INDEX_BUFFER_STRIP_CUT_VALUE
     uint32_t node_mask = 0;
     uint32_t flags = 0;  // D3D12_PIPELINE_STATE_FLAGS
+    // Round 3 (#18/#20): the fingerprint the pipeline was made for — the
+    // translator fingerprint (translation_sources.sha256 text), the program
+    // path, and the GPU name. Optional: "" when the recorder does not know
+    // them (an older writer, or a record made before the fingerprint was
+    // wired in). A reader ignores unknown fields, so the manifest version
+    // does NOT change; a record whose fingerprint differs from the current
+    // run is a stale record for warm purposes, not a corrupt one.
+    std::string translator_fingerprint;
+    std::string exe_path;
+    std::string gpu_name;
 
     std::string to_json() const {
         const auto esc = [](const std::string& s) {
@@ -212,7 +222,9 @@ struct RecordedPipeline {
            << ",\"stencil_write_mask\":" << stencil_write_mask << ",\"front\":" << face(front)
            << ",\"back\":" << face(back) << ",\"sample_quality\":" << sample_quality
            << ",\"sample_mask\":" << sample_mask << ",\"strip_cut\":" << strip_cut
-           << ",\"node_mask\":" << node_mask << ",\"flags\":" << flags << "}";
+           << ",\"node_mask\":" << node_mask << ",\"flags\":" << flags
+           << ",\"translator_fingerprint\":\"" << esc(translator_fingerprint)
+           << "\",\"exe_path\":\"" << esc(exe_path) << "\",\"gpu_name\":\"" << esc(gpu_name) << "\"}";
         return ss.str();
     }
 
@@ -289,6 +301,9 @@ struct RecordedPipeline {
         p.cull_mode = u32("cull", 0);
         p.seen_count = u64("seen", 1);
         p.compile_us = u64("compile_us", 0);
+        p.translator_fingerprint = str("translator_fingerprint");
+        p.exe_path = str("exe_path");
+        p.gpu_name = str("gpu_name");
         p.mesh = boolean("mesh", false);
         p.lazy = boolean("lazy", false);
         p.rect_capable = boolean("rect_capable", false);

@@ -1,0 +1,33 @@
+// Bus bench — compute shader (cluster E, round 3).
+//
+// Fork evidence: crates/victory-gpu/src/host/bus.rs. Each of 4,194,304
+// threads reads (or stores) 64 bytes of its own of a 256 MiB buffer, four
+// times over, between two GPU timestamps; the figure is those bytes over
+// that time. Same constants as the fork (SIZE 256 MiB, EACH 64 B, PASSES 4,
+// RUNS 7, median reported) so Dell numbers compare with the fork's.
+//
+// Bindings: set 0 binding 0 = source buffer (read-only), binding 1 = target
+// buffer (write). Push constants: row (threads per row), stores (0 = read,
+// 1 = store). The single store in the read path keeps the reads from being
+// dead-code eliminated. Compiled with glslangValidator like the other .comp
+// shaders in this directory; the generated header is bus_bench_spv.h.
+// The C++ side is runtime/src/bus_bench.h.
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer From { uint from_data[]; };
+layout(set = 0, binding = 1) buffer To { uint to_data[]; };
+layout(push_constant) uniform Push { uint row; uint stores; };
+void main() {
+    uint thread = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * row;
+    uint at = thread * 16u; // 64 bytes = 16 uints
+    if (stores != 0u) {
+        uint4 v = uint4(thread, at, ~thread, 0x9e3779b9u * thread);
+        to_data[at] = v.x; to_data[at + 1] = v.y; to_data[at + 2] = v.z; to_data[at + 3] = v.w;
+        to_data[at + 4] = v.y; to_data[at + 5] = v.z; to_data[at + 6] = v.w; to_data[at + 7] = v.x;
+        to_data[at + 8] = v.z; to_data[at + 9] = v.w; to_data[at + 10] = v.x; to_data[at + 11] = v.y;
+        to_data[at + 12] = v.w; to_data[at + 13] = v.x; to_data[at + 14] = v.y; to_data[at + 15] = v.z;
+    } else {
+        uint s = from_data[at] + from_data[at + 1] + from_data[at + 4] + from_data[at + 8];
+        to_data[at] = s; // one store so the reads are not dead-code eliminated
+    }
+}

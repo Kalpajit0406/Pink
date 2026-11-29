@@ -37,6 +37,8 @@
 
 #include "shims.h"
 
+#include "../src/crash_report.h"
+
 namespace rt::startup_trace {
 
 namespace detail {
@@ -232,6 +234,12 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
             if (!wide && fallback && r.NumberParameters >= 2 && r.ExceptionInformation[1] == fallback) return;
             std::string text = debug_text(r);
             while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+            // Round 3, cluster E: the title's debug-output lines feed the crash reporter's last-8 tail.
+            // This is the loader's only debug-output path (OutputDebugStringA/W arrive here as
+            // DBG_PRINTEXCEPTION_C/W). handler() lets debug-print exceptions through even when
+            // tracing is off (review fix F7), so untraced runs get debug lines in their crash
+            // records too; event() below is a no-op while tracing is disabled.
+            leonida::crash_report::note_debug_output(text.c_str());
             event("debug_string", "\"text\":" + quote(text));
         } else {
             std::string f = "\"code\":" + quote(hex(r.ExceptionCode)) +
@@ -344,7 +352,16 @@ inline bool skip_int3(EXCEPTION_POINTERS* info) {
 }
 
 inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
-    if (!enabled() || in_handler || !info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (in_handler) return EXCEPTION_CONTINUE_SEARCH;
+    // Debug output is recorded for the crash reporter even when tracing is
+    // off (review fix F7): the title's debug lines are the crash record's
+    // last-8 tail, and event() below is a no-op while tracing is disabled,
+    // so letting debug-print exceptions through here writes no trace output.
+    // Every other exception still needs tracing on.
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    const bool is_debug_print = code == kDbgPrint || code == kDbgPrintWide;
+    if (!is_debug_print && !enabled()) return EXCEPTION_CONTINUE_SEARCH;
     if (skip_int3(info)) return EXCEPTION_CONTINUE_EXECUTION;
     in_handler = true;
 #ifdef _MSC_VER
@@ -390,6 +407,19 @@ inline bool open(const wchar_t* path, int* error = nullptr) {
     detail::on.store(true, std::memory_order_release);
     event("trace_open", "\"pid\":" + std::to_string(GetCurrentProcessId()));
     return true;
+}
+
+// Installs the exception handler WITHOUT opening a trace file (review fix
+// F7): the crash reporter's debug-output tail needs the title's debug lines
+// even on untraced runs. Tracing stays off (detail::on is untouched), so
+// event() remains a no-op and no trace output is written — only
+// note_debug_output() records. Idempotent: a second call (or a call after
+// open()) does nothing. The handler is removed by close() at exit.
+inline void install_handler_only() {
+    if (detail::veh) return;
+    detail::veh = AddVectoredExceptionHandler(1, &detail::handler);
+    static const int atexit_registered = std::atexit(&close);
+    (void)atexit_registered;
 }
 
 // Removes the handler and closes the file (tests and process exit via atexit).

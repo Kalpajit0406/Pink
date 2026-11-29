@@ -1,0 +1,92 @@
+// Card-side buffer hash/compare (round 3, cluster C, item #4) — the GPU pass.
+//
+// One work-item per 64 KiB piece of a card-side buffer. Two modes, one
+// shader (push.mode):
+//   mode 0 (store, "card_before"): hash each piece of the card side and
+//     write the 16-byte hash (uvec4) to the before-hash buffer. Run after
+//     the CPU-side changes have been copied to the card, before the
+//     submission's shaders run.
+//   mode 1 (compare, "card_back"): hash each piece again, compare with the
+//     stored before-hash, and write 1 to changed_flags[piece] when any lane
+//     differs. The host then fetches and merges back only the flagged
+//     pieces (card_merge), exactly as the fork does
+//     (crates/victory-gpu/src/shadow.rs:200-310).
+//
+// The hash is four independent 32-bit FNV-1a lanes (one per quarter of the
+// piece), 16 bytes per piece. The C++ mirror of this indexing and hash
+// (runtime/src/card_hash_compare_mirror.h) is tested byte-for-byte against
+// a reference implementation; the GLSL syntax is verified by the Dell build
+// (glslangValidator) and the dispatch by the Dell run, not here -- the same
+// split as the swizzle kernel (dstorage_swizzle.comp).
+//
+// The 16-byte hash MUST match card_buffers.h (piece_hash_basis) and the
+// mirror: FNV-1a 32-bit, offset basis 0x811c9dc5 xor-folded per lane,
+// prime 0x01000193, bytes little-endian within each word.
+//
+// Dispatch: 1D, global size (piece_count), local size 64. The host
+// validates mode (0..1) and piece_count before dispatching; the kernel
+// trusts the push constants. All pieces are exactly 64 KiB (buffers are
+// rounded up to pieces in card_buffers.h), so there is no tail.
+//
+// Compiled with: glslangValidator -V --target-env=vulkan1.2 -Os --spirv-val
+//   card_hash_compare.comp   (see runtime/CMakeLists.txt, target
+//   card_hash_compare_spv -- same pattern as dstorage_decode_spv)
+// The SPIR-V is generated on the Dell build, not checked in here: this
+// Linux VM has no glslangValidator, so no SPIR-V can be produced or
+// executed here. A checked-in _spv.h (like indirect_clamp_spv.h) is the
+// follow-up once the Dell build has produced the SPIR-V once.
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Card { uint data[]; } card_buf;
+layout(set = 0, binding = 1) buffer Before { uvec4 data[]; } before_buf;
+layout(set = 0, binding = 2) writeonly buffer Changed { uint data[]; } changed_buf;
+
+layout(push_constant) uniform Push {
+    uint mode;         // 0 = store hashes, 1 = compare and flag
+    uint piece_count;  // pieces in this buffer
+    uint base_word;    // first word of this buffer in card_buf
+} push;
+
+// Words per 64 KiB piece (16384), per lane (4096). MUST match the mirror.
+const uint WORDS_PER_PIECE = 16384u;
+const uint WORDS_PER_LANE = 4096u;
+
+// FNV-1a 32-bit. MUST match piece_hash_basis() in card_buffers.h.
+uint fnv_basis(uint lane) {
+    return 0x811c9dc5u ^ (0x01000193u * (lane + 1u) * 0x9e3779b1u);
+}
+
+uvec4 hash_piece(uint piece) {
+    uint base = push.base_word + piece * WORDS_PER_PIECE;
+    uvec4 h = uvec4(fnv_basis(0u), fnv_basis(1u), fnv_basis(2u), fnv_basis(3u));
+    for (uint w = 0u; w < WORDS_PER_LANE; ++w) {
+        uint word0 = card_buf.data[base + 0u * WORDS_PER_LANE + w];
+        uint word1 = card_buf.data[base + 1u * WORDS_PER_LANE + w];
+        uint word2 = card_buf.data[base + 2u * WORDS_PER_LANE + w];
+        uint word3 = card_buf.data[base + 3u * WORDS_PER_LANE + w];
+        // FNV-1a over the 4 bytes of each word, little-endian byte order.
+        for (uint b = 0u; b < 4u; ++b) {
+            h.x = (h.x ^ ((word0 >> (b * 8u)) & 0xffu)) * 0x01000193u;
+            h.y = (h.y ^ ((word1 >> (b * 8u)) & 0xffu)) * 0x01000193u;
+            h.z = (h.z ^ ((word2 >> (b * 8u)) & 0xffu)) * 0x01000193u;
+            h.w = (h.w ^ ((word3 >> (b * 8u)) & 0xffu)) * 0x01000193u;
+        }
+    }
+    return h;
+}
+
+void main() {
+    uint piece = gl_GlobalInvocationID.x;
+    if (piece >= push.piece_count) return;
+    uvec4 h = hash_piece(piece);
+    if (push.mode == 0u) {
+        before_buf.data[piece] = h;
+        changed_buf.data[piece] = 0u;
+    } else {
+        uvec4 before = before_buf.data[piece];
+        changed_buf.data[piece] = (h != before) ? 1u : 0u;
+    }
+}

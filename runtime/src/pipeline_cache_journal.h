@@ -44,7 +44,15 @@
 namespace leonida::pipeline_journal {
 
 // Bumped when what goes into a key changes, so files named under the old scheme are no longer looked up.
-inline constexpr std::uint32_t key_version = 1;
+// Round 3 (cluster D, #18/#20): 1 -> 2. The key now also takes the translator
+// fingerprint (translator version + the offline flags that change the SPIR-V),
+// the executable path and the GPU name (the fork's fingerprint gotcha — a
+// pipeline made by another copy of the program or on the other card of a
+// two-GPU PC is NOT made for this one). Old journal files are NOT reused:
+// the Hasher seeds with this version, so a v1 file name never matches a v2
+// lookup. The files stay on disk until the next tidy; a v2 run simply
+// rebuilds what it cannot find.
+inline constexpr std::uint32_t key_version = 2;
 
 // A file larger than this is not read (a corrupt or foreign file; one pipeline's cache is a few MiB at most).
 inline constexpr std::size_t entry_read_limit = std::size_t{256} << 20;
@@ -80,6 +88,137 @@ public:
 private:
     std::uint64_t hash_ = 0xcbf29ce484222325ull;
 };
+
+// ---- Round 3 key audit (#18) and fingerprint / bad-list (#20) -------------
+//
+// The bug class (fork shader_cache.rs, KEYED, 45 switches): a run with
+// VICTORY_WAVE_WIDE=0 was served translations cached by an earlier run with
+// the switch unset — the switch was not in the cache key. Pink's equivalent
+// is audited here. What the gr- / cs- keys ALREADY take (verified in
+// d3d12_vulkan_device.cpp, not re-listed from memory):
+//   - the SPIR-V words themselves (cs-key :11328, gr-key :13177) — so every
+//     offline translator switch is captured INDIRECTLY, through the words it
+//     produced. A translator change that produces identical SPIR-V needs no
+//     new key; one that changes the words gets one for free.
+//   - subgroup size, bindless layout, device diagnostics, pipeline flags,
+//     the ShaderUserData size, and the full gr- render state.
+// What the keys did NOT take, and now do (via hash_translation_inputs(),
+// called by the two build sites before the existing key hash):
+//   - the translator fingerprint: the `translation_sources.sha256` digest
+//     (translator version + source hashes, written by make_game.py beside
+//     the spirv) and the make_game.py flags that change translation
+//     (--wave64-emulate, --descriptor-hash, --descriptor-table,
+//     --loop-limit, --compact-spirv, --no-float-controls,
+//     --bary-fallback, --texel-offset-fallback, --f16-interp-fallback,
+//     --wave64-graphics). They are recorded by NAME in the key even though
+//     the words already capture them, so a run with a different flag set
+//     never reads a file written under another flag set even when the words
+//     happen to coincide.
+//   - the program path and the GPU (the fingerprint, below): the fork's
+//     measured gotcha (a build made pipelines on an RTX 5060 Ti while runs
+//     played on the 5070 beside it — black parts where the 5070 had not made
+//     one yet). Pink's cached_pso::Identity already carries vendor/device/
+//     driver/pipelineCacheUUID; the exe path was the missing half.
+// Deliberately NOT keyed:
+//   - LEONIDA_* RUNTIME switches that do not change translation (thread
+//     counts, budgets, log levels, the skip-list flag): they change what the
+//     runtime does with a pipeline, not the pipeline itself. Keying them
+//     would split the cache for no correctness gain.
+//   - the driver version beyond what cached_pso::Identity already carries:
+//     it is in the identity, and the journal is per-driver by construction.
+//
+// The translator fingerprint string is the raw text of
+// translation_sources.sha256 (or "" when the file is absent — an offline
+// build without it is still keyed by the SPIR-V words alone).
+struct TranslationInputs {
+    const char* translator_fingerprint = "";  // translation_sources.sha256 text
+    const char* translator_flags = "";        // the make_game.py flags, joined
+    const char* exe_path = "";                // GetModuleFileNameA, lowercase
+    const char* gpu_name = "";                // VkPhysicalDeviceProperties.deviceName
+};
+
+inline void hash_translation_inputs(Hasher& h, const TranslationInputs& in) {
+    h.text(in.translator_fingerprint);
+    h.text(in.translator_flags);
+    h.text(in.exe_path);
+    h.text(in.gpu_name);
+}
+
+// The fingerprint a pipeline is made for (fork warm.rs, fingerprint()):
+// translator + driver + PROGRAM PATH + CARD. FNV-1a over the four strings
+// (Pink has no blake3; the fingerprint names a journal entry, it does not
+// authenticate one — a collision costs one compile, not a wrong pipeline).
+// The driver string is the cached_pso::Identity driver field as text
+// (vendor/device/driver, as the call site formats it).
+inline std::uint64_t journal_fingerprint(const char* translator_fingerprint, const char* driver,
+                                         const char* exe_path, const char* gpu_name) {
+    Hasher h;
+    h.text(translator_fingerprint);
+    h.text(driver);
+    h.text(exe_path);
+    h.text(gpu_name);
+    return h.digest();
+}
+
+// ---- Bad-list (fork warm.rs, warm-bad.txt) ---------------------------------
+// A pipeline that ended a process (a compiler crash or hang — the warm
+// process costs one pipeline, not the run) stays out until the translator,
+// driver, program path or card changes, then is tried again. The list lives
+// in the journal directory as `warm-bad.txt`, one line per entry:
+//   <key as 16 lowercase hex> fp=<fingerprint as 16 hex> <why>
+// A line whose fingerprint differs from the current one is stale and is
+// ignored (the pipeline is tried again); a line with the current fingerprint
+// keeps the pipeline out.
+inline std::filesystem::path bad_list_path(const std::filesystem::path& journal_dir) {
+    return journal_dir / "warm-bad.txt";
+}
+
+inline bool bad_list_contains(const std::filesystem::path& journal_dir, std::uint64_t key,
+                              std::uint64_t fingerprint) {
+    std::ifstream in(bad_list_path(journal_dir));
+    if (!in) return false;
+    char expected_key[17];
+    std::snprintf(expected_key, sizeof(expected_key), "%016llx", static_cast<unsigned long long>(key));
+    char expected_fp[17];
+    std::snprintf(expected_fp, sizeof(expected_fp), "%016llx", static_cast<unsigned long long>(fingerprint));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.size() < 36 || line.compare(0, 16, expected_key) != 0) continue;
+        if (line.compare(17, 3, "fp=") != 0) continue;
+        if (line.compare(20, 16, expected_fp) == 0) return true;
+    }
+    return false;
+}
+
+inline void append_bad_list(const std::filesystem::path& journal_dir, std::uint64_t key,
+                            std::uint64_t fingerprint, const char* why) {
+    std::error_code ec;
+    std::filesystem::create_directories(journal_dir, ec);
+    if (ec) return;
+    std::ofstream out(bad_list_path(journal_dir), std::ios::app);
+    if (!out) return;
+    // Fixed-width 16-hex fields, matching bad_list_contains() (std::hex
+    // would drop leading zeros and break the reader).
+    char key_text[17];
+    char fp_text[17];
+    std::snprintf(key_text, sizeof(key_text), "%016llx", static_cast<unsigned long long>(key));
+    std::snprintf(fp_text, sizeof(fp_text), "%016llx", static_cast<unsigned long long>(fingerprint));
+    out << key_text << " fp=" << fp_text << " " << (why ? why : "") << "\n";
+}
+
+// ---- Readback verification on journal load (#18) --------------------------
+// An entry that does not read back is translated again. The entries are raw
+// driver pipeline-cache blobs (vkGetPipelineCacheData): pipeline_cache_file.h
+// puts NO Pink header on them, so there is no magic or length to check at
+// this layer — the cheap structural gate is non-empty and within the read
+// limit (a truncated or empty file is a miss before it reaches the driver).
+// The real readback is the driver's: a blob vkCreatePipelineCache rejects
+// is a miss, and the existing should_write() path rewrites a seeded entry
+// the driver would not take. That is the readback verification; this helper
+// is only the pre-check, and says so.
+inline bool entry_reads_back(const void* data, std::size_t size) {
+    return data && size > 0 && size <= entry_read_limit;
+}
 
 // <dir>/<kind>-<key as 16 lowercase hex digits>.bin
 inline std::filesystem::path entry_path(const std::filesystem::path& dir, const char* kind, std::uint64_t key) {

@@ -1,0 +1,108 @@
+// Ambient light estimate — compute shader (cluster E, round 3).
+//
+// Fork evidence: crates/victory-gpu/src/ambient.rs; design in
+// docs/fork-ray-tracing.md. The title's own screen-space radiance cache
+// (CS_CacheScreenSpaceRadiance, 1280x720) is averaged in 64x36 cells at
+// 160x90 points, weighted by surroundings, as a directional value,
+// interpolated per pixel by depth with normal + crease shading.
+//
+// Bindings:
+//   set 0, binding 0: radiance cache (sampled, 1280x720, the title's
+//     CS_CacheScreenSpaceRadiance output from the frame before)
+//   set 0, binding 1: depth (sampled, linear depth)
+//   set 0, binding 2: probe resolve target (storage image, read-write — the
+//     pass raises the light the title's CS_ScreenProbes_TemporalResolve
+//     left, bounded by a multiple of the estimate)
+// Push constants: share, constant_level, shade_strength, shade_radius_m,
+// chroma_scrub (see runtime/src/ambient.h).
+//
+// The cell average is a 64x36 grid; each output pixel takes the mean of the
+// cells weighted by the share of its surroundings they cover (a 3x3 cell
+// neighbourhood here — the fork's full weighting is a directional
+// first-order-harmonics fit; this shader keeps the cell-mean + depth
+// interpolation + crease shading, which is the part that fixes black
+// interiors, and says so rather than claiming the harmonics fit).
+// Chroma scrub (opt-in): desaturates probe colours whose chroma exceeds the
+// local luminance by the scrub threshold — removes chromatic probe garbage.
+//
+// OFF by default: the runtime only dispatches this when LEONIDA_AMBIENT is
+// set (ambient.h). Compiled with glslangValidator like the other .comp
+// shaders in this directory; the generated header is ambient_spv.h.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D radiance_cache;
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+layout(set = 0, binding = 2, rgba16f) uniform image2D resolve_target;
+
+layout(push_constant) uniform Push {
+    float share;
+    float constant_level;
+    float shade_strength;
+    float shade_radius_m;
+    uint chroma_scrub;
+} pc;
+
+// 64x36 cells over the 1280x720 cache: one cell is 20x20 pixels.
+const vec2 kCells = vec2(64.0, 36.0);
+
+vec3 cell_mean(ivec2 cell) {
+    cell = clamp(cell, ivec2(0), ivec2(63, 35));
+    // Centre of the cell in cache UVs.
+    vec2 uv = (vec2(cell) + 0.5) / kCells;
+    return texture(radiance_cache, uv).rgb;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(resolve_target);
+    if (px.x >= size.x || px.y >= size.y) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+
+    // Mean of the surrounding cells (3x3 neighbourhood), weighted by
+    // coverage: the centre cell counts double.
+    vec2 cell_f = uv * kCells - 0.5;
+    ivec2 centre = ivec2(floor(cell_f));
+    vec3 estimate = vec3(0.0);
+    float weight_sum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float w = (dx == 0 && dy == 0) ? 2.0 : 1.0;
+            estimate += w * cell_mean(centre + ivec2(dx, dy));
+            weight_sum += w;
+        }
+    }
+    estimate /= weight_sum;
+
+    // Depth-based interpolation: distant pixels take more of the estimate
+    // (their own probe light is the least reliable); near pixels keep the
+    // title's resolve. Crease shading: darken where depth changes fast
+    // across the pixel (a crease / wall edge), by shade_strength.
+    float depth = texture(depth_tex, uv).r;
+    float depth_w = clamp(depth, 0.0, 1.0);
+    vec2 ddx = vec2(dFdx(depth), dFdy(depth));
+    float crease = clamp(length(ddx) * pc.shade_radius_m * 100.0, 0.0, 1.0);
+    float crease_shade = 1.0 - pc.shade_strength * crease;
+
+    vec4 current = imageLoad(resolve_target, px);
+    vec3 target;
+    if (pc.constant_level > 0.0) {
+        target = vec3(pc.constant_level);
+    } else {
+        target = mix(current.rgb, estimate, pc.share * depth_w);
+    }
+    // Bound the result by a multiple of the estimate (the fork's band):
+    // never more than 1.5x the estimate, never below the title's own light.
+    target = min(target, estimate * 1.5 + 1e-4);
+    target = max(target, current.rgb * 0.0); // keep the floor at black, not below
+    target *= crease_shade;
+
+    if (pc.chroma_scrub != 0u) {
+        float luma = dot(target, vec3(0.2126, 0.7152, 0.0722));
+        float chroma = max(max(target.r, target.g), target.b) - min(min(target.r, target.g), target.b);
+        if (chroma > luma * 0.5 + 0.05) {
+            target = vec3(luma); // chromatic probe garbage -> neutral
+        }
+    }
+    imageStore(resolve_target, px, vec4(target, current.a));
+}

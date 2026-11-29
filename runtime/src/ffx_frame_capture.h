@@ -25,6 +25,7 @@
 // nothing and FG skips the frame.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <mutex>
 
@@ -54,6 +55,20 @@ struct FfxUpscaleFrame {
     float camera_near = 0.0f;
     float camera_far = 0.0f;
     float camera_fov_angle_vertical = 0.0f;
+    // Round 3 (#8): the title camera vectors, REQUIRED by
+    // ffxDispatchDescFrameGenerationPrepareV2 (GPUOpen: "Failing to specify
+    // these fields or providing incorrect/low-precision values may result in
+    // incorrect rendering"). The upscale dispatch does NOT carry them — they
+    // come from a separate feed (note_camera(), below), recorded alongside
+    // the latest upscale frame. `camera_valid` is false until the feed has
+    // supplied non-zero vectors; the SDK FG stage refuses to dispatch
+    // PrepareV2 while it is false. The vectors are in the title's world
+    // space, same units as the depth buffer's view-space conversion.
+    bool camera_valid = false;
+    std::array<float, 3> camera_position{};
+    std::array<float, 3> camera_up{};
+    std::array<float, 3> camera_right{};
+    std::array<float, 3> camera_forward{};
     std::uint64_t sequence = 0;
 };
 
@@ -119,8 +134,36 @@ public:
         latest_.camera_near = upscale->cameraNear;
         latest_.camera_far = upscale->cameraFar;
         latest_.camera_fov_angle_vertical = upscale->cameraFovAngleVertical;
+        // The camera feed's latest vectors, recorded with the frame. The
+        // feed updates between dispatches; the vectors are copied at the
+        // upscale dispatch so a frame and its camera cannot drift apart.
+        latest_.camera_valid = pending_camera_valid_;
+        latest_.camera_position = pending_camera_position_;
+        latest_.camera_up = pending_camera_up_;
+        latest_.camera_right = pending_camera_right_;
+        latest_.camera_forward = pending_camera_forward_;
         latest_.sequence = ++upscale_dispatches_;
         has_latest_ = true;
+    }
+
+    // Records the title camera vectors for the NEXT upscale frame (round 3,
+    // #8). Called by the camera feed — the wiring that reads the title's
+    // camera (a live readout, not in this file) — once per frame, before the
+    // upscale dispatch. All-zero vectors are refused (they would poison the
+    // record: PrepareV2 with a zero camera is worse than no camera). Until
+    // any feed exists, camera_valid stays false and the SDK FG stage stays
+    // off — that is the wiring gap, not a bug in the capture.
+    void note_camera(const std::array<float, 3>& position, const std::array<float, 3>& up,
+                     const std::array<float, 3>& right, const std::array<float, 3>& forward) {
+        if (position == std::array<float, 3>{} && up == std::array<float, 3>{} &&
+            right == std::array<float, 3>{} && forward == std::array<float, 3>{})
+            return;
+        std::lock_guard lock(mutex_);
+        pending_camera_position_ = position;
+        pending_camera_up_ = up;
+        pending_camera_right_ = right;
+        pending_camera_forward_ = forward;
+        pending_camera_valid_ = true;
     }
 
     bool latest(FfxUpscaleFrame& out) const {
@@ -172,6 +215,11 @@ public:
         other_dispatches_ = 0;
         last_other_type_ = 0;
         real_ = nullptr;
+        pending_camera_valid_ = false;
+        pending_camera_position_ = {};
+        pending_camera_up_ = {};
+        pending_camera_right_ = {};
+        pending_camera_forward_ = {};
     }
 
 private:
@@ -185,6 +233,13 @@ private:
     std::uint64_t other_dispatches_ = 0;
     ffx::StructType last_other_type_ = 0;
     ffx::PfnDispatch real_ = nullptr;
+    // Round 3 (#8): the camera feed's latest vectors, copied into the next
+    // upscale frame by note_dispatch(). See note_camera().
+    bool pending_camera_valid_ = false;
+    std::array<float, 3> pending_camera_position_{};
+    std::array<float, 3> pending_camera_up_{};
+    std::array<float, 3> pending_camera_right_{};
+    std::array<float, 3> pending_camera_forward_{};
 };
 
 // The production capture instance (one per process; the inline function-local static is a
