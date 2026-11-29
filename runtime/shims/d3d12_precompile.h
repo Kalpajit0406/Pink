@@ -43,4 +43,12 @@ int compile_server(const CompileServerOptions& options);
 // device or the library could not be had.
 int precompile_compute_pipelines(const PrecompileOptions& options);
 
+// gta6rt --precompile-pipelines --graphics (item 3): builds the graphics pipelines a previous session recorded
+// in the manifest (LEONIDA_MANIFEST_PATH, or pipelines.manifest), ahead of play. The manifest is the only source
+// of real graphics PSOs, so this only warms pipelines already seen; each is rebuilt from its full recipe and lands
+// in the gr- journal. Variant 0 only. Returns 0 when every selected record was built, 2 when some could not be
+// built, 1 when the device, the library, or the manifest could not be had. --check prints the count of records
+// that cannot be built (entries gone from the library), not the unjournaled ones.
+int precompile_graphics_pipelines(const PrecompileOptions& options);
+
 }  // namespace rt::d3d12

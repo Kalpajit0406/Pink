@@ -72,6 +72,13 @@ struct BudgetConfig {
     bool handoff = false;               // LEONIDA_MEM_HANDOFF=1
     uint64_t rt_reserve_bytes = 0;      // LEONIDA_RT_RESERVE_MB * 1 MiB (0 = no reserve): render-target
                                         // headroom counted as used (see evaluate_pressure)
+    uint64_t gpu_decode_reserve_bytes = 0;  // LEONIDA_DSTORAGE_GPU_DECODE_RESERVE_MB * 1 MiB (0..256):
+                                        // VRAM reserved from the upload ring for the GPU decode
+                                        // staging (2 slots x 16 MiB = 32 MiB). 0 = no reservation
+                                        // (the default: GPU decode is off, the ring is unchanged).
+                                        // The Dell run sets 32 alongside LEONIDA_DSTORAGE_GPU_DECODE=1.
+                                        // See runtime/src/dstorage_gpu_decode.h for why the ring
+                                        // funds this and the arena funds the FG history instead.
 };
 
 inline BudgetConfig load_budget_config() {
@@ -92,12 +99,24 @@ inline BudgetConfig load_budget_config() {
     // render targets measured 652 MB before the world and 2,255-2,352 MB right after its first frame, so the
     // reserve covers the ~1,700 MB growth with margin. Set to 0 to disable.
     c.rt_reserve_bytes = env_u64("LEONIDA_RT_RESERVE_MB", 1888, 0, 8192) << 20;
+    c.gpu_decode_reserve_bytes = env_u64("LEONIDA_DSTORAGE_GPU_DECODE_RESERVE_MB", 0, 0, 256) << 20;
     return c;
 }
 
 inline const BudgetConfig& budget_config() {
     static const BudgetConfig cfg = load_budget_config();
     return cfg;
+}
+
+// The upload ring's effective cap: the configured ring minus whatever the GPU decode staging
+// reserved from it (0 by default — GPU decode is off, so the ring is unchanged). The ring is
+// floored at 32 MiB (the LEONIDA_MEM_RING_MB minimum): a reserve larger than ring - 32 MiB
+// is clamped, not allowed to starve the publish path the ring exists for.
+inline uint64_t effective_ring_bytes(const BudgetConfig& cfg = budget_config()) {
+    const uint64_t floor_bytes = 32ull << 20;
+    if (cfg.ring_bytes <= floor_bytes) return cfg.ring_bytes;
+    const uint64_t reserve = (std::min)(cfg.gpu_decode_reserve_bytes, cfg.ring_bytes - floor_bytes);
+    return cfg.ring_bytes - reserve;
 }
 
 // The budget number, decided deliberately (3.1): 6 GiB (LEONIDA_MAX_VRAM_MB=6144, LEONIDA_TITLE_MEMORY_MB=6144).
@@ -147,7 +166,14 @@ inline PressureTier current_pressure(const BudgetConfig& cfg = budget_config()) 
     std::lock_guard lock(mu);
     if (now - last_sample >= std::chrono::milliseconds(250)) {
         const VramBudget vram = memory_figures::latest_vram();
+#ifdef _WIN32
         const uint64_t priv = cfg.max_host_ram_bytes ? memory_figures::private_bytes(memory_figures::process_memory()) : 0;
+#else
+        // process_memory() is Windows-only (GetProcessMemoryInfo, memory_figures.h): off Windows the
+        // process figures report 0, as a read=false ProcessMemory does. Without this guard the Linux
+        // host build fails in every test that includes this header (same fix as sotm_accounting.h).
+        const uint64_t priv = 0;
+#endif
         cached.store(static_cast<uint8_t>(evaluate_pressure(vram, priv, cfg)), std::memory_order_relaxed);
         last_sample = now;
     }

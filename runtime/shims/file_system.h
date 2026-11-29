@@ -28,6 +28,11 @@ void configure(const std::filesystem::path& game_dir, const std::filesystem::pat
 
 std::filesystem::path game_dir();
 std::filesystem::path overlay_dir();
+// Resolves a title-visible path to the Win32 path a read would open (GAME: -> overlay copy when one
+// exists, else <game dir>\<rest>; anything else passes through unchanged), or an empty path when the
+// title's read would fail. Item 5: the on-fault restream records the resolved path at write time so
+// the fault handler can open it with plain CreateFileW.
+std::filesystem::path resolve_read_path(const std::wstring& path);
 // The folder "T:\" names in this process: <overlay dir>\.gta6rt-temp\<stem>, or <stem>-2, -3, ... when that name was
 // taken (scratch_stem(), reserve_unique_dir). Reserved on the first T: call or the first call of this function for the
 // overlay and kept for the rest of the process; empty while no overlay is configured or when no folder could be made.
