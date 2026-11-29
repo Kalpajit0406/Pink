@@ -920,6 +920,64 @@ int main() {
         EXPECT(s.latency_samples == 2 && s.latency_p50_us == 1000 && s.latency_p99_us == 8000);
     }
 
+    // note_presented (VK_KHR_present_wait feedback): a real present re-bases the vblank grid towards the display.
+    {
+        auto near = [](double a, double b) { return (a > b ? a - b : b - a) < 1e-6; };
+        // Ignored with no grid to correct: unpaced, uncapped, suspended.
+        {
+            ManualFrameClock clock;
+            FramePacer pacer(clock);
+            pacer.note_presented(1000);
+            EXPECT(pacer.pacing_summary().real_samples == 0);
+            EXPECT(setup(pacer, 1));
+            pacer.set_uncapped(true);
+            pacer.note_presented(period);
+            EXPECT(pacer.pacing_summary().real_samples == 0);
+            pacer.set_uncapped(false);
+            pacer.suspend();
+            pacer.note_presented(period);
+            EXPECT(pacer.pacing_summary().real_samples == 0);
+        }
+        // Epoch 0, period 16000: acks at 16000 (on the grid), 20000 (+4000 late), 33000 (on the nudged grid),
+        // 41000 (half a period off: the -2000 nudge clamps to -1000), 48000 (on the grid again).
+        ManualFrameClock clock;
+        FramePacer pacer(clock);
+        EXPECT(setup(pacer, 1));
+        pacer.note_presented(16000);  // error 0, no interval yet (first ack)
+        FramePacingSummary s = pacer.pacing_summary();
+        EXPECT(s.real_samples == 0 && near(s.real_drift_us, 0.0));
+        pacer.note_presented(20000);  // error +4000: interval 4000, epoch 0 -> 1000
+        s = pacer.pacing_summary();
+        EXPECT(s.real_samples == 1 && near(s.real_mean_us, 4000.0) && near(s.real_drift_us, 2000.0));
+        pacer.note_presented(33000);  // error 0 on the nudged grid (16000+1000, 33000): proves the +1000 nudge
+        s = pacer.pacing_summary();
+        EXPECT(s.real_samples == 2 && near(s.real_mean_us, 8500.0) && near(s.real_drift_us, 4000.0 / 3.0));
+        pacer.note_presented(41000);  // error -8000 (half a period): nudge clamps to -1000, epoch 1000 -> 0
+        s = pacer.pacing_summary();
+        EXPECT(s.real_samples == 3 && near(s.real_mean_us, 25000.0 / 3.0) && near(s.real_drift_us, -1000.0));
+        pacer.note_presented(48000);  // error 0 on the grid again: proves the clamp (an unclamped -2000 would
+                                      // have underflowed the epoch and this ack would not be on-grid)
+        s = pacer.pacing_summary();
+        EXPECT(s.real_samples == 4 && near(s.real_mean_us, 8000.0) && near(s.real_drift_us, -800.0));
+        // An ack from before the current epoch (a present queued before the last SetFrameIntervalX) records no
+        // grid error and no interval: it predates this grid, and it moves no state.
+        clock.advance_us(10000);  // now 10000
+        EXPECT(pacer.set_frame_interval(period, 1, 0) == pacer_hr::ok);  // epoch 10000
+        pacer.note_presented(500);
+        s = pacer.pacing_summary();
+        EXPECT(s.real_samples == 4 && near(s.real_drift_us, -800.0));
+        // Suspend clears the real-interval baseline, like the PresentX one: the first ack after re-setup adds
+        // no interval.
+        pacer.suspend();
+        pacer.resume();  // resume() alone does not re-register; the interval is set again after it
+        EXPECT(pacer.set_frame_interval(period, 1, 0) == pacer_hr::ok);
+        EXPECT(pacer.schedule_frame_event(frame_event_origin, 0, 0) == pacer_hr::ok);
+        pacer.note_presented(clock.now_us() + period);
+        s = pacer.pacing_summary();
+        EXPECT(s.real_samples == 4);
+        std::printf("note_presented: grid correction converges, clamp holds, stale acks ignored: ok\n");
+    }
+
     std::printf("frame_pacer_test: all cases pass\n");
     return 0;
 }

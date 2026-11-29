@@ -67,6 +67,8 @@ XboxPresentation::XboxPresentation(std::unique_ptr<WindowPresenter> presenter, l
         }
     }
     display_white_thread_ = std::thread([this] { display_white_worker(); });
+    if (presenter_->present_wait_supported())
+        present_wait_thread_ = std::thread([this] { present_wait_worker(); });
 }
 
 XboxPresentation::~XboxPresentation() {
@@ -77,6 +79,12 @@ XboxPresentation::~XboxPresentation() {
     }
     worker_wake_.notify_all();
     display_white_thread_.join();
+    {
+        std::lock_guard lock(present_wait_mutex_);
+        present_wait_stop_ = true;
+    }
+    present_wait_wake_.notify_all();
+    if (present_wait_thread_.joinable()) present_wait_thread_.join();
     presenter_->set_abort(nullptr);
 }
 
@@ -85,7 +93,7 @@ void XboxPresentation::log_pacing_summary() const {
     std::fprintf(stderr,
                  "[rt] present: pacing summary frames=%llu samples=%llu target_us=%u mean_us=%.1f drift_us=%+.1f "
                  "p50_us=%llu p95_us=%llu p99_us=%llu latency_samples=%llu latency_p50_us=%llu "
-                 "latency_p95_us=%llu latency_p99_us=%llu\n",
+                 "latency_p95_us=%llu latency_p99_us=%llu real_samples=%llu real_mean_us=%.1f real_drift_us=%+.1f\n",
                  static_cast<unsigned long long>(s.frames),
                  static_cast<unsigned long long>(s.samples),
                  s.target_interval_us,
@@ -97,7 +105,10 @@ void XboxPresentation::log_pacing_summary() const {
                  static_cast<unsigned long long>(s.latency_samples),
                  static_cast<unsigned long long>(s.latency_p50_us),
                  static_cast<unsigned long long>(s.latency_p95_us),
-                 static_cast<unsigned long long>(s.latency_p99_us));
+                 static_cast<unsigned long long>(s.latency_p99_us),
+                 static_cast<unsigned long long>(s.real_samples),
+                 s.real_mean_us,
+                 s.real_drift_us);
 }
 
 // Windows' SDR white level costs a QueryDisplayConfig and two DisplayConfigGetDeviceInfo calls (measured in
@@ -113,6 +124,50 @@ void XboxPresentation::display_white_worker() {
             lock.lock();
         }
         worker_wake_.wait_for(lock, std::chrono::seconds(1), [this] { return worker_stop_; });
+    }
+}
+
+// VK_KHR_present_wait: waits for each present's id to be shown and feeds the real time to the pacer, so pacing
+// tracks the display instead of the CPU vblank model. The 5 ms poll is the wake (nothing notifies per present):
+// an ack up to 5 ms late is a constant pacing offset the pacer's damped, clamped grid correction absorbs. The
+// wait never holds the pacer mutex (note_presented takes it) and never holds present_wait_mutex_ while waiting,
+// so the dtor's stop lands promptly; a present that has not shown yet is waited for again, and a newer id
+// supersedes it on the next loop.
+void XboxPresentation::present_wait_worker() {
+    std::unique_lock lock(present_wait_mutex_);
+    while (!present_wait_stop_ && !present_wait_dead_) {
+        present_wait_wake_.wait_for(lock, std::chrono::milliseconds(5),
+                                    [this] { return present_wait_stop_ || present_wait_dead_; });
+        if (present_wait_stop_ || present_wait_dead_) break;
+        const std::uint64_t generation = presenter_->present_generation();
+        const std::uint64_t id = presenter_->last_present_id();
+        if (generation != last_waited_generation_) {
+            // The swapchain was replaced: ids restart at 1, so nothing from the old generation is waited for.
+            last_waited_generation_ = generation;
+            last_waited_id_ = 0;
+        }
+        if (id == 0 || id == last_waited_id_) continue;
+        lock.unlock();
+        const VkResult waited = presenter_->wait_for_present(generation, id, 100'000'000);  // 100 ms
+        lock.lock();
+        if (waited == VK_SUCCESS) {
+            pacer_.note_presented(pacer_.now_us());
+            last_waited_id_ = id;
+        } else if (waited == VK_ERROR_OUT_OF_DATE_KHR) {
+            // Retired while waiting: drop it; the next loop re-reads the new generation's latest id.
+            last_waited_id_ = 0;
+        } else if (waited == VK_TIMEOUT) {
+            // Not shown yet: keep waiting for the same id (a newer id supersedes it on the next loop).
+        } else {
+            // Device loss or any other wait error: the display is gone; never wait again (the pacer keeps its
+            // CPU model, and the watchdog owns the exit).
+            if (!logged_present_wait_dead_) {
+                logged_present_wait_dead_ = true;
+                std::fprintf(stderr, "[rt] present: present wait failed (%d): present-wait disabled\n",
+                             static_cast<int>(waited));
+            }
+            present_wait_dead_ = true;
+        }
     }
 }
 
@@ -179,11 +234,22 @@ HRESULT XboxPresentation::present_x(UINT plane_count, const XboxPresentPlanePara
     // A zero, negative or NaN threshold never tears; an uncapped frame is never late for anything either.
     const float threshold = params ? params->ImmediateThresholdPercent : 0.0f;
     const bool wants_tear = threshold > 0.0f && !pacer_.uncapped();
-    if (wants_tear && !presenter_->tear_supported())
-        log_once(logged_threshold_,
-                 "ImmediateThresholdPercent has no effect on this swapchain (tearing disabled by LEONIDA_PRESENT_NO_TEAR, "
-                 "no VK_KHR/EXT_swapchain_maintenance1, or no IMMEDIATE/FIFO_RELAXED mode the surface can switch to): "
-                 "a late frame waits for the next vblank");
+    if (wants_tear && !presenter_->tear_supported()) {
+        // The tear decision itself is already correct (tear_supported()); this names the cause, so a Dell run
+        // does not have to guess which of the three gates refused it.
+        if (presenter_->no_tear())
+            log_once(logged_threshold_,
+                     "ImmediateThresholdPercent has no effect on this swapchain (tearing disabled by "
+                     "LEONIDA_PRESENT_NO_TEAR): a late frame waits for the next vblank");
+        else if (!presenter_->maintenance1())
+            log_once(logged_threshold_,
+                     "ImmediateThresholdPercent has no effect on this swapchain (no VK_KHR/EXT_swapchain_maintenance1): "
+                     "a late frame waits for the next vblank");
+        else
+            log_once(logged_threshold_,
+                     "ImmediateThresholdPercent has no effect on this swapchain (no IMMEDIATE/FIFO_RELAXED mode the "
+                     "surface can switch to): a late frame waits for the next vblank");
+    }
 
     // Unpaced (no interval registered, or uncapped): do not hold the queue for vblanks.
     const UINT sync_interval = pacer_.registered() && !pacer_.uncapped() ? 1 : 0;

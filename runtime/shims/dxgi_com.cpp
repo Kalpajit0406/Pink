@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -235,7 +236,19 @@ public:
         const VkExtent2D size = size_or_client(desc.Width, desc.Height, {256u, 256u});
         const std::uint32_t w = size.width;
         const std::uint32_t h = size.height;
-        const bool allow_tearing = (flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+        // LEONIDA_PRESENT_NO_TEAR=1 (the same flag the window presenter reads) keeps a DXGI chain FIFO too:
+        // this is the only choke point — SwapChain::init is the only caller of swapchain_.create, and Present()
+        // just passes DXGI_PRESENT_ALLOW_TEARING through to a chain that was created FIFO.
+        bool tear_allowed = true;
+        {
+            char* value = nullptr;
+            std::size_t length = 0;
+            if (_dupenv_s(&value, &length, "LEONIDA_PRESENT_NO_TEAR") == 0 && value) {
+                tear_allowed = value[0] == '\0' || std::strcmp(value, "0") == 0;
+                std::free(value);
+            }
+        }
+        const bool allow_tearing = (flags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0 && tear_allowed;
         if (!swapchain_.create(hwnd, w, h, vk_fmt, desc.BufferCount, allow_tearing)) return false;
         source_size_ = {w, h};
         if (flags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {

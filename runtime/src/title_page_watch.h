@@ -566,6 +566,10 @@ inline void remove(std::uintptr_t address) {
 
 inline std::uint64_t generation() { return state().generation.load(std::memory_order_acquire); }
 
+// The number of the last asking given out (see ask, fence): a caller that takes it just after the bytes it
+// protects were read can use it as the `since` of a later fence.
+inline std::uint64_t asked() { return state().asked.load(std::memory_order_acquire); }
+
 // Whether `address` is in a write-watched reservation.
 inline bool contains(std::uintptr_t address) {
     State& s = state();
@@ -702,6 +706,75 @@ std::uint64_t ask(std::uint64_t reader, const Runs& runs, Dirty&& dirty, Refused
     // What every reader has seen goes, once the journal doubled or every kPruneEvery askings (a pruning that dropped
     // little, readers being behind then, must not stop the next); past kMaxPages, what is more than kKeep askings old
     // goes too.
+    constexpr std::uint64_t kPruneEvery = 256;
+    if (s.written.size() > 4096 && (s.written.size() > 2 * s.pruned_size || now - s.pruned_at >= kPruneEvery)) {
+        s.pruned_at = now;
+        std::uint64_t seen = now;
+        for (const auto& [id, last] : s.readers) seen = (std::min)(seen, last);
+        if (s.written.size() > kMaxPages && now > kKeep && seen < now - kKeep) {
+            seen = now - kKeep;
+            s.floor = (std::max)(s.floor, seen);
+        }
+        std::erase_if(s.written, [seen](const auto& entry) { return entry.second <= seen; });
+        s.pruned_size = s.written.size();
+    }
+    return now;
+}
+
+// One asking for a handoff fence (see maybe_handoff_title_texture in shims/d3d12_vulkan_device.cpp): the
+// kernel's written pages of each run are taken and cleared, then `dirty` is set when a page of the runs was
+// written after `since` — the asking number the caller took just after the upload whose bytes the fence
+// protects — when the reservation holding a run was recorded after `since` (or is not recorded: reserved
+// again, not added yet), or when `since` is older than what the journal still holds; `refused` is set when
+// the kernel refused a run (no longer write-watched: released). The findings are journalled with the
+// asking's number, like ask(), so the shadows still see them: the fence consumes nothing for other readers.
+// `since` is the caller's, not a reader's last asking, and no reader is advanced: a reader's last asking
+// moves past journal entries for ranges it never asked, so one shared handoff reader would miss a write a
+// shadow journalled between two handoffs of different textures. `runs` is a vector of (from, to) pairs, each
+// inside one recorded reservation (see for_each_in); a run the caller passes that no reservation holds
+// anymore is refused, not silently skipped. Returns the asking's number. The prune block is ask()'s, copied:
+// the fence journals, so it must prune like an asking does.
+template <class Runs>
+std::uint64_t fence(const Runs& runs, std::uint64_t since, bool& dirty, bool& refused) {
+    State& s = state();
+    std::lock_guard lock(s.journal);
+    const std::uint64_t now = s.asked.fetch_add(1, std::memory_order_acq_rel) + 1;
+    dirty = false;
+    refused = false;
+    s.refusals.assign(runs.size(), 0);
+    for (std::size_t r = 0; r < runs.size(); ++r) {
+        const auto [from, to] = runs[r];
+        ULONG_PTR count = (to - from) / kPage;
+        if (s.found.size() < count) s.found.resize(count);
+        ULONG granularity = 0;
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(from), to - from, s.found.data(), &count,
+                          &granularity) != 0) {
+            s.refusals[r] = 1;
+            continue;
+        }
+        for (ULONG_PTR k = 0; k < count; ++k)
+            s.written[reinterpret_cast<std::uintptr_t>(s.found[k]) & ~(kPage - 1)] = now;
+    }
+    for (std::size_t r = 0; r < runs.size(); ++r) {
+        const auto [from, to] = runs[r];
+        if (s.refusals[r]) {
+            refused = true;
+            continue;
+        }
+        // Forgotten before `since`, or a reservation new to the caller: all of it. Looked up after `now` was
+        // taken, so a reservation recorded later has a higher number and is dirty at the next fence too.
+        const std::uint64_t reserved = born(from);
+        if (since < s.floor || !reserved || reserved > since) {
+            dirty = true;
+            continue;
+        }
+        for (auto it = s.written.lower_bound(from); it != s.written.end() && it->first < to; ++it) {
+            if (it->second > since) {
+                dirty = true;
+                break;
+            }
+        }
+    }
     constexpr std::uint64_t kPruneEvery = 256;
     if (s.written.size() > 4096 && (s.written.size() > 2 * s.pruned_size || now - s.pruned_at >= kPruneEvery)) {
         s.pruned_at = now;

@@ -772,6 +772,18 @@ void to_ansi(const WIN32_FIND_DATAW& wide, WIN32_FIND_DATAA* ansi) {
 
 }  // namespace
 
+// Item 5: resolves a title-visible path to the Win32 path a read would open (GAME: -> overlay copy when
+// one exists, else <game dir>\<rest>; anything else passes through unchanged), or an empty path when
+// the title's read would fail (refused name, deleted file, no game root). The on-fault restream
+// records the resolved path at write time -- on a DStorage worker thread, where read_target() may
+// allocate and lock -- so the fault handler can open it with plain CreateFileW, which must not run
+// the mapping (it allocates and takes g_mutex).
+std::filesystem::path resolve_read_path(const std::wstring& path) {
+    const Target t = read_target(path);
+    if (t.error) return {};
+    return t.path;
+}
+
 void configure(const std::filesystem::path& game_dir, const std::filesystem::path& overlay_dir) {
     std::lock_guard lock(g_mutex);
     g_game_dir = game_dir;

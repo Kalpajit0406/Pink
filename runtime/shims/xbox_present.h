@@ -181,6 +181,7 @@ private:
     HRESULT present_x(UINT plane_count, const XboxPresentPlaneParameters* planes, const XboxPresentParameters* params);
     float effective_sdr_white_nits();  // override, else the cached Windows setting while HDR10, else 203
     void display_white_worker();       // refreshes display_white_ off the present path
+    void present_wait_worker();        // waits for each present id to be shown, feeds the pacer the real time
     std::unique_ptr<WindowPresenter> presenter_;
     std::unique_ptr<leonida::FrameClock> own_clock_;
     leonida::FramePacer pacer_;
@@ -200,6 +201,19 @@ private:
     bool worker_stop_ = false;
     std::thread display_white_thread_;
     bool logged_null_token_ = false, logged_stale_token_ = false, logged_repeated_token_ = false;
+    // The present-wait thread (VK_KHR_present_wait): waits for each present's id to be shown and feeds the real
+    // time to the pacer (FramePacer::note_presented), so pacing tracks the display, not the CPU vblank model.
+    // Started in the ctor only when presenter_->present_wait_supported(); joined in the dtor. Same shape as the
+    // display-white worker (its own mutex/CV/stop flag — the two threads never share a wait). The members below
+    // are only touched by the worker thread itself, so they need no atomics.
+    std::mutex present_wait_mutex_;
+    std::condition_variable present_wait_wake_;
+    bool present_wait_stop_ = false;
+    std::thread present_wait_thread_;
+    std::uint64_t last_waited_id_ = 0;         // last present id the waiter confirmed shown
+    std::uint64_t last_waited_generation_ = 0;  // swapchain generation last_waited_id_ belongs to
+    bool present_wait_dead_ = false;            // set once on device loss / any wait error: never wait again
+    bool logged_present_wait_dead_ = false;
 };
 
 inline constexpr UINT xbox_frame_event_origin = leonida::frame_event_origin;

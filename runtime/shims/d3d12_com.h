@@ -192,6 +192,14 @@ struct VulkanDeviceInfo {
     // instance (only meaningful with `presentation`): a vsync swapchain can switch to IMMEDIATE or FIFO_RELAXED per
     // present, which PresentX's ImmediateThresholdPercent uses.
     bool swapchain_maintenance1 = false;
+    // VK_KHR_present_wait and VK_KHR_present_id and their presentWait / presentId features are enabled on the
+    // device: the presenter attaches a strictly increasing id to every present, and a waiter thread can ask
+    // vkWaitForPresentKHR when it was shown (pacing on real presentation, not the CPU vblank model).
+    bool present_wait = false;
+    bool present_id = false;
+    // VK_KHR_present_mode_fifo_latest_ready (or VK_EXT_present_mode_fifo_latest_ready) and its
+    // presentModeFifoLatestReady feature are enabled on the device: a vsync swapchain may use FIFO_LATEST_READY.
+    bool fifo_latest_ready = false;
     // VK_EXT_swapchain_colorspace is enabled on the instance (with `presentation`): the surface can list its HDR10
     // (ST.2084) formats, which a PresentX plane in HDR10 uses. Without it HDR10 planes are tone mapped to SDR.
     bool swapchain_colorspace = false;
@@ -529,6 +537,17 @@ public:
     bool tear_supported() const;
     bool last_present_tore() const;
     std::uint64_t tear_presents() const;
+    // See VulkanPresenter::no_tear / maintenance1: which of the three (NO_TEAR, no maintenance1, no mode) is why a
+    // late frame waits instead of tearing — the threshold log in the Xbox shim names the cause.
+    bool no_tear() const;
+    bool maintenance1() const;
+    // See VulkanPresenter::present_wait_supported / last_present_id / present_generation / present_mode /
+    // wait_for_present: the present-wait thread's view of the presenter.
+    bool present_wait_supported() const;
+    std::uint64_t last_present_id() const;
+    std::uint64_t present_generation() const;
+    VkPresentModeKHR present_mode() const;
+    VkResult wait_for_present(std::uint64_t generation, std::uint64_t id, std::uint64_t timeout_ns) const;
     // Screenshot support for tests: every presented frame is also copied to host memory (call before presenting).
     bool enable_capture();
     // See VulkanPresenter::set_abort: polled while a present waits for a swapchain image.

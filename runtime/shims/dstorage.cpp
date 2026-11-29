@@ -39,10 +39,12 @@
 #include "../src/guarded_copy.h"
 #include "../src/shader_directory.h"
 #include "../src/dstorage_swizzle.h"
+#include "../src/dstorage_gpu_decode.h"
 #include "../src/dstorage_trace.h"
 #include "../src/dstorage_hold.h"
 #include "dstorage_xs_abi.h"
 #include "dstorage_staging.h"
+#include "file_system.h"  // rt::fs::resolve_read_path for the restream provenance (item 5)
 #include "../src/sotm_page_table.h"
 #include "startup_trace.h"
 #include "xmem.h"
@@ -606,7 +608,7 @@ void log_hold(const char* event, uint64_t n, unsigned capacity, size_t held_now)
 // Only sampled when request tracing is enabled. Times include work done by the file/decode worker.
 struct Timing {
     using Clock = std::chrono::steady_clock;
-    long long read{}, inflate{}, bcpack{}, copy{}, unshuffle{};
+    long long read{}, inflate{}, bcpack{}, copy{}, unshuffle{}, gpu_decode{};
     static Clock::time_point start() {
         return leonida::dstorage::trace_enabled() ? Clock::now() : Clock::time_point{};
     }
@@ -1087,14 +1089,14 @@ private:
                     const bool pages = (o & options::kDestinationPages) != 0;
                     std::fprintf(stderr, "[rt] ds-request queue=%p options=%llx zlib=%d bc=%llu sw=%llu "
                                  "dest=%s address=%p file=%ls offset=%llu src=%u mid=%u dst=%u cancelled=%d hr=%08lx "
-                                 "tick_ms=%llu page_offset=%u read_us=%lld inflate_us=%lld bc_us=%lld copy_us=%lld sw_us=%lld paired=%d reason=%s priority=%d\n",
+                                 "tick_ms=%llu page_offset=%u read_us=%lld inflate_us=%lld bc_us=%lld copy_us=%lld sw_us=%lld gpu_us=%lld paired=%d reason=%s priority=%d\n",
                                  static_cast<void*>(this), o, int(options::zlib(o)), options::bcpack(o),
                                  options::swizzle(o), pages ? "pages" : "buffer", r.Destination,
                                  e.file ? e.file->path().c_str() : L"-", e.file ? r.FileOffset : 0ull,
                                  r.SourceSize, r.IntermediateSize, r.DestinationSize, int(e.cancelled),
                                  static_cast<unsigned long>(hr), GetTickCount64(),
                                  pages ? unsigned(r.DestinationPageOffset) : 0u, e.timing.read, e.timing.inflate,
-                                 e.timing.bcpack, e.timing.copy, e.timing.unshuffle, int(prepared != nullptr), e.reason, int(desc_.Priority));
+                                 e.timing.bcpack, e.timing.copy, e.timing.unshuffle, e.timing.gpu_decode, int(prepared != nullptr), e.reason, int(desc_.Priority));
                     if (hr == E_DSTORAGE_ACCESS_VIOLATION) {
                         const void* cpu = pages ? r.DestinationPageArray : cpu_destination(r);
                         MEMORY_BASIC_INFORMATION info{};
@@ -1240,15 +1242,29 @@ private:
         return reinterpret_cast<void*>(leonida::title_gpu_views::to_cpu(reinterpret_cast<uintptr_t>(r.Destination)));
     }
     // A request that wrote its destination tells the D3D12 layer, whose images of textures in that memory are filled
-    // from it (title_texel_writes).
+    // from it (title_texel_writes). It also records the full decode recipe for the on-fault restream (item 5):
+    // the whole DSTORAGE_REQUEST option bits (zlib / BCPack mode / swizzle), IntermediateSize, and the file
+    // path RESOLVED to the Win32 path a read would open (rt::fs::resolve_read_path: GAME: -> overlay copy
+    // else <game dir>\<rest>). The resolution happens here, on a worker thread, because the mapping
+    // allocates and locks and must never run in the fault handler; the handler opens the recorded path
+    // with plain CreateFileW. A memory-source request has no file (empty path -> restream falls back to
+    // zeros); a file that is already closed resolves to empty for the same reason.
     static HRESULT written(const DSTORAGE_REQUEST& r, HRESULT hr) {
         if (SUCCEEDED(hr)) {
             leonida::title_texel_writes::note(cpu_destination(r), r.DestinationSize);
             const uint64_t opt = r.Options.AsUINT64;
-            const uint16_t codec = (opt & 0xF0) ? 1 : 0;
+            // Legacy one-bit codec field: 1 when any BCPack mode is set (the mode field is bits 1-4 per
+            // dsx::options; the old 0xF0 mask tested swizzle bits instead). Nothing reads this field
+            // today; the restream uses the full option bits recorded below.
+            const uint16_t codec = ((opt >> 1) & 0xF) ? 1 : 0;
             uint32_t file_id = 0;
+            std::wstring file_path;
             if (r.File) {
                 file_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(r.File) & 0xFFFFFFFF);
+                if (File* f = live_file(r.File)) {
+                    file_path = rt::fs::resolve_read_path(f->path()).wstring();
+                    f->Release();
+                }
             }
             leonida::sotm::page_table().record_provenance(
                 reinterpret_cast<uintptr_t>(cpu_destination(r)),
@@ -1256,7 +1272,10 @@ private:
                 file_id,
                 r.FileOffset,
                 r.SourceSize,
-                codec
+                codec,
+                opt,
+                r.IntermediateSize,
+                file_path
             );
         }
         return hr;
@@ -1339,6 +1358,47 @@ private:
         return S_OK;
     }
 
+    // GPU decode (Phase 5, P0): attempt the GPU route for a request the CPU is about to decode.
+    // Returns true when the GPU produced `data` (decoded) and the CPU decode must be skipped;
+    // false when the CPU decode must run. On false `data` still holds the compressed input the
+    // CPU decode needs — a kernel failure never destroys it (the GPU writes into a scratch
+    // first and only moves it into `data` on success). In P0 no kernel is registered, so every
+    // eligible attempt declines and the CPU runs; the wiring (eligibility -> attempt -> fallback)
+    // is what is tested. The production kernel registry is filled by the backend in P1.
+    static bool try_gpu_decode_request(const DSTORAGE_REQUEST& r, bool memory, unsigned bc, unsigned sw,
+                                       std::vector<uint8_t>& data, long long& gpu_us) {
+        const auto o = r.Options.AsUINT64;
+        leonida::dstorage::GpuDecodeRequest req;
+        req.has_zlib = options::zlib(o);
+        req.bc_codec = bc;
+        req.sw_mode = sw;
+        req.source_size = r.SourceSize;
+        req.intermediate_size = r.IntermediateSize;
+        req.destination_size = r.DestinationSize;
+        req.file_backed = !memory;
+        req.has_pages = (o & (options::kSourcePages | options::kDestinationPages)) != 0;
+        if (!leonida::dstorage::gpu_decode_eligible(req)) return false;
+        const auto begin = Timing::start();
+        std::vector<uint8_t> decoded(r.DestinationSize);
+        std::vector<uint8_t> scratch_a((std::max)(r.IntermediateSize, r.DestinationSize));
+        std::vector<uint8_t> scratch_b(r.DestinationSize);
+        if (!leonida::dstorage::try_gpu_decode(req, data, decoded, gpu_kernels(), scratch_a, scratch_b))
+            return false;
+        gpu_us = Timing::elapsed(begin);
+        data = std::move(decoded);
+        if (leonida::dstorage::trace_enabled())
+            std::fprintf(stderr, "[rt] ds-gpu-decode dest=%u gpu_us=%lld (CPU decode skipped)\n",
+                         r.DestinationSize, gpu_us);
+        return true;
+    }
+
+    // The production kernel registry. P0: empty — no kernel is registered, so every eligible
+    // attempt declines to the CPU. P1 fills this from the backend (the swizzle dispatch first).
+    static const leonida::dstorage::GpuDecodeKernels& gpu_kernels() {
+        static const leonida::dstorage::GpuDecodeKernels kernels;
+        return kernels;
+    }
+
     HRESULT prepare(Entry& e, std::vector<uint8_t>& data) try {
         const auto& r = e.request;
         const auto o = r.Options.AsUINT64;
@@ -1355,7 +1415,11 @@ private:
         if (bc || sw || options::zlib(o)) {
             set_decompression_pending(+1);
             try {
-                hr = decode_stages(e, bc, sw, data);
+                // GPU decode first when the request is eligible; on any decline or kernel
+                // failure the compressed input in `data` is untouched and the CPU decode
+                // below runs (the fallback). A GPU success skips decode_stages entirely.
+                if (!try_gpu_decode_request(r, memory, bc, sw, data, e.timing.gpu_decode))
+                    hr = decode_stages(e, bc, sw, data);
             } catch (const std::bad_alloc&) {
                 hr = E_OUTOFMEMORY;
             }

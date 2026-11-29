@@ -519,6 +519,7 @@ int usage() {
 // gta6rt --precompile-pipelines ...: argv[1] is the mode.
 int precompile_main(int argc, wchar_t** argv) {
     rt::d3d12::PrecompileOptions options;
+    bool graphics = false;  // --graphics: warm the manifest's graphics pipelines instead of the compute library
     const auto number = [&](int& i, auto& out) {
         if (i + 1 >= argc) return false;
         wchar_t* end = nullptr;
@@ -541,6 +542,7 @@ int precompile_main(int argc, wchar_t** argv) {
         else if (a == L"--list") options.dry_run = true;
         else if (a == L"--check") options.check_only = true;
         else if (a == L"--via-helper") options.via_helper = true;
+        else if (a == L"--graphics") graphics = true;
         else if (a == L"--manifest" && i + 1 < argc) {
             const std::wstring part = argv[++i];
             SetEnvironmentVariableW(L"LEONIDA_MANIFEST_PATH", part.c_str());
@@ -550,6 +552,7 @@ int precompile_main(int argc, wchar_t** argv) {
         } else ok = false;
         if (!ok) return usage();
     }
+    if (graphics) return rt::d3d12::precompile_graphics_pipelines(options);
     return rt::d3d12::precompile_compute_pipelines(options);
 }
 

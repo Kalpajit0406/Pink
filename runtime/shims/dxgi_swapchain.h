@@ -20,6 +20,7 @@
 #include "../src/vulkan_backend.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -572,6 +573,15 @@ private:
         destroy_offscreen();
         swapchain_ = next;
         present_mode_ = chosen_present_mode;
+        // One line per rebuild: the mode the chain was created with, so a Dell run settles whether the DXGI path
+        // tore (IMMEDIATE) or waited (FIFO/MAILBOX).
+        std::fprintf(stderr, "[rt] dxgi: swapchain present mode=%s allow_tearing=%d %ux%u\n",
+                     chosen_present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR
+                         ? "IMMEDIATE"
+                         : chosen_present_mode == VK_PRESENT_MODE_MAILBOX_KHR
+                               ? "MAILBOX"
+                               : chosen_present_mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO" : "?",
+                     int(allow_tearing_), ext.width, ext.height);
         format_ = (preferred_format != VK_FORMAT_UNDEFINED) ? preferred_format : chosen.format;
         surface_extent_ = ext;
         extent_ = (width > 0 && height > 0) ? VkExtent2D{width, height} : ext;

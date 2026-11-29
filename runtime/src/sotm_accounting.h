@@ -24,6 +24,7 @@
 #include <psapi.h>
 #endif
 
+#include "governor_vram_probe.h"
 #include "memory_figures.h"
 #include "memory_profile_loader.h"
 
@@ -184,7 +185,14 @@ public:
 
     std::string to_json(double timestamp_s, const VramBudget& vram) const {
         char buf[2048];
+#ifdef _WIN32
         const auto pm = memory_figures::process_memory();
+#else
+        // process_memory() is Windows-only (GetProcessMemoryInfo, memory_figures.h): off Windows the
+        // process figures report 0, as a read=false ProcessMemory does. Without this guard the Linux
+        // host build fails in every test that includes this header.
+        const memory_figures::ProcessMemory pm{};
+#endif
         const auto sc = query_system_commit();
 
         int n = std::snprintf(buf, sizeof(buf),
@@ -357,6 +365,11 @@ struct GovernorPreset {
 };
 
 inline GovernorPreset detect_and_apply_governor() {
+    // Hardware VRAM probe (item 4): ask host DXGI for the real adapter before any preset decision, and
+    // publish it as LEONIDA_MAX_VRAM_MB when unset, so the clamp below sees hardware truth instead of
+    // nothing. Configured still wins when set; a failed probe falls through silently.
+    publish_probed_vram_mb();
+
     uint64_t total_ram_mb = 16384;
 #ifdef _WIN32
     MEMORYSTATUSEX mem_status{sizeof(MEMORYSTATUSEX)};
@@ -414,8 +427,8 @@ inline GovernorPreset detect_and_apply_governor() {
     //
     // VRAM clamp: the RAM thresholds above can pick preset C (Series X profile) on a machine with 32 GB of RAM
     // and only 6 GB of VRAM. The Governor runs before any device exists, so it cannot query the driver heap; it
-    // clamps on the configured VRAM budget instead (LEONIDA_MAX_VRAM_MB, which the shipped profiles set to the
-    // card's VRAM). Unset: no clamp, the RAM selection stands.
+    // clamps on the VRAM budget instead -- LEONIDA_MAX_VRAM_MB as configured, or as published by the host DXGI
+    // probe at the top of this function when unset. Unset and unprobed: no clamp, the RAM selection stands.
     {
         // getenv (not GetEnvironmentVariableA): this header also builds on Linux, where DWORD does not exist.
         const char* vram_text = std::getenv("LEONIDA_MAX_VRAM_MB");

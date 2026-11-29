@@ -178,6 +178,12 @@ struct FramePacingSummary {
     std::uint64_t latency_p50_us = 0;     // nearest-rank 50th percentile origin-to-present latency in us
     std::uint64_t latency_p95_us = 0;     // nearest-rank 95th percentile origin-to-present latency in us
     std::uint64_t latency_p99_us = 0;     // nearest-rank 99th percentile origin-to-present latency in us
+    // Real presents (VK_KHR_present_wait; note_presented): present-to-present intervals measured at the display,
+    // not at the PresentX call, and the grid error of each (shown time minus the nearest model vblank).
+    std::uint64_t real_samples = 0;       // real present-to-present intervals in the ring buffer
+    double real_mean_us = 0.0;            // mean real present-to-present interval over `real_samples`
+    double real_drift_us = 0.0;           // mean grid error over the real presents (0 when none): +ve, the display
+                                          // shows frames after the model vblank (the grid is early); -ve, before it
 };
 
 class FrameTokenSource {
@@ -400,6 +406,7 @@ public:
         suspended_ = true;
         interval_set_ = false;
         has_last_present_ = false;  // do not count the suspended pause as a frame interval after resume
+        has_last_real_shown_ = false;  // likewise for the real present-to-present intervals
         for (bool& a : event_armed_) a = false;
         pending_.clear();
         cv_.notify_all();
@@ -414,6 +421,43 @@ public:
     }
 
     bool suspended() const { std::lock_guard guard(mutex_); return suspended_; }
+    // Now, in the pacer's clock (what the present-wait thread stamps its acks with).
+    std::uint64_t now_us() { return clock_.now_us(); }
+
+    // A real present was shown at `shown_time_us` (pacer clock; from vkWaitForPresentKHR, which reports as close
+    // as possible to the first pixel). Corrects the vblank grid towards the real display: the error between the
+    // shown time and the nearest model vblank nudges epoch_us_ by a damped, clamped quarter of it, so the grid
+    // converges on the display instead of drifting with the steady clock, and a wrong ack (the grid was re-based
+    // since the present, or the wait returned late) moves the grid at most 1000 us (1 ms — the
+    // clamp; review F4: the old "250 us" was wrong, the nudge is clamp(error/4, -1000, +1000)).
+    // present-to-present interval and the grid error for the pacing summary. Ignored when unpaced, uncapped or
+    // suspended (there is no grid to correct), and when the ack is stale — shown before the current epoch, or
+    // not after the last acked present — which records nothing and moves no state. Thread-safe: takes the pacer
+    // mutex, and is never called with it held (the waiter thread calls it after vkWaitForPresentKHR returns).
+    void note_presented(std::uint64_t shown_time_us) {
+        std::lock_guard guard(mutex_);
+        if (!interval_set_ || uncapped_ || suspended_ || period_us_ == 0) return;
+        // An ack from before the current grid, or one older than (or the same as) the last acked present, is
+        // stale: it records nothing and moves no state.
+        if (shown_time_us < epoch_us_) return;
+        if (has_last_real_shown_ && shown_time_us <= last_real_shown_us_) return;
+        if (has_last_real_shown_) {
+            real_interval_ring_[real_interval_head_] = shown_time_us - last_real_shown_us_;
+            real_interval_head_ = (real_interval_head_ + 1) % frame_pacing_window;
+            if (real_interval_count_ < frame_pacing_window) ++real_interval_count_;
+        }
+        has_last_real_shown_ = true;
+        last_real_shown_us_ = shown_time_us;
+        const std::uint64_t since = shown_time_us - epoch_us_;
+        const std::uint64_t nearest = (since + period_us_ / 2) / period_us_;  // round to the nearest vblank
+        const std::uint64_t model = epoch_us_ + nearest * period_us_;
+        const std::int64_t error = std::int64_t(shown_time_us) - std::int64_t(model);  // [-period/2, +period/2]
+        real_error_ring_[real_error_head_] = error;
+        real_error_head_ = (real_error_head_ + 1) % frame_pacing_window;
+        if (real_error_count_ < frame_pacing_window) ++real_error_count_;
+        const std::int64_t nudge = std::clamp(error / 4, std::int64_t(-1000), std::int64_t(1000));
+        epoch_us_ = std::uint64_t(std::int64_t(epoch_us_) + nudge);
+    }
     std::uint64_t tokens_issued() const { return tokens_->issued(); }
     const std::shared_ptr<FrameTokenSource>& token_source() const { return tokens_; }
     std::uint32_t frames_in_flight() {
@@ -437,6 +481,8 @@ public:
         FramePacingSummary out;
         std::vector<std::uint64_t> intervals;
         std::vector<std::uint64_t> latencies;
+        std::vector<std::uint64_t> real_intervals;
+        std::vector<std::int64_t> real_errors;
         {
             std::lock_guard guard(mutex_);
             out.frames = presents_recorded_;
@@ -445,6 +491,10 @@ public:
             for (std::size_t i = 0; i < interval_count_; ++i) intervals.push_back(interval_ring_[i]);
             latencies.reserve(latency_count_);
             for (std::size_t i = 0; i < latency_count_; ++i) latencies.push_back(latency_ring_[i]);
+            real_intervals.reserve(real_interval_count_);
+            for (std::size_t i = 0; i < real_interval_count_; ++i) real_intervals.push_back(real_interval_ring_[i]);
+            real_errors.reserve(real_error_count_);
+            for (std::size_t i = 0; i < real_error_count_; ++i) real_errors.push_back(real_error_ring_[i]);
         }
         auto percentile = [](const std::vector<std::uint64_t>& sorted, std::size_t pct) -> std::uint64_t {
             if (sorted.empty()) return 0;
@@ -468,6 +518,17 @@ public:
             out.latency_p50_us = percentile(latencies, 50);
             out.latency_p95_us = percentile(latencies, 95);
             out.latency_p99_us = percentile(latencies, 99);
+        }
+        if (!real_intervals.empty()) {
+            out.real_samples = real_intervals.size();
+            double sum = 0.0;
+            for (std::uint64_t v : real_intervals) sum += double(v);
+            out.real_mean_us = sum / double(real_intervals.size());
+        }
+        if (!real_errors.empty()) {
+            double sum = 0.0;
+            for (std::int64_t v : real_errors) sum += double(v);
+            out.real_drift_us = sum / double(real_errors.size());
         }
         return out;
     }
@@ -651,6 +712,15 @@ private:
     std::array<std::uint64_t, frame_pacing_window> latency_ring_{};
     std::size_t latency_head_ = 0;
     std::size_t latency_count_ = 0;
+    // Real presents (note_presented): intervals measured at the display, and the grid error of each.
+    std::array<std::uint64_t, frame_pacing_window> real_interval_ring_{};
+    std::size_t real_interval_head_ = 0;
+    std::size_t real_interval_count_ = 0;
+    std::array<std::int64_t, frame_pacing_window> real_error_ring_{};
+    std::size_t real_error_head_ = 0;
+    std::size_t real_error_count_ = 0;
+    bool has_last_real_shown_ = false;
+    std::uint64_t last_real_shown_us_ = 0;
     std::deque<Pending> pending_;
     std::deque<Record> records_;
 };

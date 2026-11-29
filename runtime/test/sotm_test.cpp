@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cstdio>
+#include <cwchar>  // std::wcscmp (item 5 provenance path check)
 #include <iostream>
 #include "../src/sotm_accounting.h"
 #include "../src/sotm_budget.h"
@@ -151,6 +152,51 @@ int main() {
     assert(!pt.can_decommit(p3_addr, p3_addr + 64 * 1024));
     pt.invalidate_range(p3_addr, 64 * 1024);
     assert(!pt.is_device_only(p3_addr));
+
+    // (item 5) Provenance recipe + VEH-safe copy + restream mark. A fresh address so the p3 hysteresis
+    // above cannot interfere.
+    const uintptr_t p5_addr = 0x300000000ULL;
+    const uint64_t p5_options = (1ull << 0) | (1ull << 1) | (1ull << 5);  // zlib + bcpack mode 1 + swizzle 1
+    pt.record_provenance(p5_addr, 64 * 1024, 9, 0x2000, 0x800, 1, p5_options, 0x400,
+                         L"C:\\game\\pkg\\tex.pack");
+    const auto* p5_prov = pt.get_provenance(p5_addr);
+    assert(p5_prov != nullptr);
+    assert(p5_prov->options == p5_options);
+    assert(p5_prov->intermediate_size == 0x400);
+    assert(p5_prov->dest_base == p5_addr);
+    assert(p5_prov->dest_size == 64 * 1024);
+    assert(p5_prov->path_idx != leonida::sotm::kInvalidIndex);
+    // A second record with the same path shares the dedup'd path table entry.
+    const uintptr_t p5b_addr = 0x300100000ULL;
+    pt.record_provenance(p5b_addr, 64 * 1024, 9, 0x3000, 0x800, 1, p5_options, 0x400,
+                         L"C:\\game\\pkg\\tex.pack");
+    assert(pt.get_provenance(p5b_addr)->path_idx == p5_prov->path_idx);
+    // The VEH-safe copy returns the recipe and the path in caller storage; a too-small buffer and an
+    // unrecorded address both fail (zeros fallback in the handler).
+    leonida::sotm::Provenance copied{};
+    wchar_t path_buf[512]{};
+    assert(pt.copy_provenance(p5_addr, copied, path_buf, 512));
+    assert(copied.options == p5_options && copied.intermediate_size == 0x400);
+    assert(std::wcscmp(path_buf, L"C:\\game\\pkg\\tex.pack") == 0);
+    wchar_t tiny_buf[4]{};
+    assert(!pt.copy_provenance(p5_addr, copied, tiny_buf, 4));
+    assert(!pt.copy_provenance(0x310000000ULL, copied, path_buf, 512));
+    // mark_restreamed flips EvictedRestreamable -> BothClean only, keeping the ColdShared pin and the
+    // provenance; it is a no-op on any other state.
+    pt.set_range(p5_addr, 64 * 1024, leonida::sotm::PageState::HostOnly, leonida::sotm::AllocClass::UploadOnce);
+    pt.mark_gpu_upload(p5_addr, 64 * 1024, 3);
+    pt.mark_device_only(p5_addr, p5_addr + 64 * 1024);
+    assert(pt.recommit_on_fault(p5_addr, true));  // read fault: EvictedRestreamable + ColdShared
+    assert(pt.get_page(p5_addr)->state == leonida::sotm::PageState::EvictedRestreamable);
+    pt.mark_restreamed(p5_addr);
+    assert(pt.get_page(p5_addr)->state == leonida::sotm::PageState::BothClean);
+    assert(pt.get_page(p5_addr)->cls == leonida::sotm::AllocClass::ColdShared);
+    assert(pt.get_provenance(p5_addr) != nullptr);
+    pt.mark_restreamed(p5_addr);  // no-op on BothClean
+    assert(pt.get_page(p5_addr)->state == leonida::sotm::PageState::BothClean);
+    pt.mark_cpu_write(p5_addr, 64 * 1024);
+    pt.mark_restreamed(p5_addr);  // no-op on BothDirty
+    assert(pt.get_page(p5_addr)->state == leonida::sotm::PageState::BothDirty);
 
     std::printf("[test] Page table, handoff, and budget pressure tests passed.\n");
     std::printf("[test] All SOTM unit tests passed successfully!\n");

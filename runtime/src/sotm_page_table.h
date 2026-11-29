@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace leonida::sotm {
@@ -36,6 +37,17 @@ struct Provenance {
     uint32_t length = 0;     // Compressed / source length
     uint16_t codec = 0;      // 0=raw, 1=zlib, 2=bcpack, etc.
     uint16_t reserved = 0;
+    // (item 5) Full decode recipe for the on-fault restream. codec above is a single bit (zlib or not) and
+    // cannot rebuild a page: the restream replays the whole request, so it needs the request's destination
+    // base (a page's offset within the request is page - dest_base), both sizes, the full option bits
+    // (zlib / BCPack mode / swizzle mode), and a stable file key. The file key is an index into the
+    // path table below, not the IDStorageFileX* pointer: the pointer is ephemeral (ABA reuse after the
+    // file is freed), the path is stable and re-openable with ReOpenFile/CreateFileW.
+    uint64_t dest_base = 0;        // Request destination base (CPU view)
+    uint32_t dest_size = 0;        // DestinationSize (decoded length)
+    uint32_t intermediate_size = 0; // IntermediateSize (zlib output size when BCPack follows)
+    uint64_t options = 0;          // Full DSTORAGE_REQUEST option bits
+    uint32_t path_idx = kInvalidIndex; // Index into path_table_, or kInvalidIndex (no file)
 };
 
 struct PageEntry {
@@ -181,11 +193,10 @@ public:
     // recommitted as if it held data: a read fault leaves it EvictedRestreamable (neither tier holds it; the
     // provenance below can rebuild it), a write fault leaves it BothDirty (the faulting write is about to fill
     // it, so it needs a re-upload). The provenance is PRESERVED in both cases: invalidating it, as before, made
-    // the page unrestreamable (the recommit was zeros and nothing could ever rebuild the real bytes). A full
-    // on-fault restream (re-reading the package in the handler) does not exist yet; preserving the provenance
-    // and naming the state honestly is what makes it possible, and the fault handler logs the recommit so the
-    // next crash log names the page. A read fault pins the page (faultCount 3 -> ColdShared) so the handoff
-    // never decommits it again: a page the CPU reads is not a GPU-only page.
+    // the page unrestreamable (the recommit was zeros and nothing could ever rebuild the real bytes). The
+    // on-fault restream (item 5, dstorage_restream.h) replays the provenance in the handler and flips a
+    // successful read fault to BothClean via mark_restreamed(). A read fault pins the page (faultCount 3 ->
+    // ColdShared) so the handoff never decommits it again: a page the CPU reads is not a GPU-only page.
     bool recommit_on_fault(uintptr_t addr, bool is_read = false) {
         PageEntry* entry = get_page(addr);
         if (!entry || entry->tag != page_tag(addr) || entry->state != PageState::DeviceOnly) return false;
@@ -215,7 +226,8 @@ public:
         }
     }
 
-    uint32_t record_provenance(uintptr_t base, size_t size, uint32_t file_id, uint64_t offset, uint32_t length, uint16_t codec) {
+    uint32_t record_provenance(uintptr_t base, size_t size, uint32_t file_id, uint64_t offset, uint32_t length, uint16_t codec,
+                               uint64_t options = 0, uint32_t intermediate_size = 0, const std::wstring& path = {}) {
         std::lock_guard lock(prov_mutex_);
         const uint32_t idx = static_cast<uint32_t>(provenance_table_.size());
         Provenance prov;
@@ -223,7 +235,12 @@ public:
         prov.offset = offset;
         prov.length = length;
         prov.codec = codec;
-        provenance_table_.push_back(prov);
+        prov.dest_base = base;
+        prov.dest_size = static_cast<uint32_t>(size);
+        prov.intermediate_size = intermediate_size;
+        prov.options = options;
+        prov.path_idx = path.empty() ? kInvalidIndex : path_index_for(path);
+        provenance_table_.push_back(std::move(prov));
 
         const uintptr_t start_page = base & ~(kPageSize - 1);
         const uintptr_t end_page = (base + size + kPageSize - 1) & ~(kPageSize - 1);
@@ -259,6 +276,47 @@ public:
         const uint32_t idx = entry.provIndex;
         if (idx == kInvalidIndex || idx >= provenance_table_.size()) return nullptr;
         return &provenance_table_[idx];
+    }
+
+    // (item 5) VEH-safe provenance copy for the on-fault restream. get_provenance() returns a pointer into
+    // provenance_table_, which a concurrent record_provenance() (a DStorage worker thread) can reallocate
+    // out from under the reader; the fault handler must not dereference it. This copies the entry and its
+    // file path into caller-owned storage (the path goes to a stack buffer -- copying a std::wstring would
+    // allocate from the process heap, which the faulting thread may hold) under prov_mutex_, so the copy is
+    // atomic against record_provenance(). Returns false when the page has no provenance or the path does
+    // not fit the buffer; the caller then falls back to zeros. Lock order: g_fault_lock -> prov_mutex_;
+    // nothing takes prov_mutex_ then g_fault_lock (record_provenance takes prov_mutex_ then alloc_mutex_
+    // only), so this cannot deadlock against the recorder.
+    bool copy_provenance(uintptr_t addr, Provenance& out, wchar_t* path_buf, size_t path_buf_chars) const {
+        std::lock_guard lock(prov_mutex_);
+        const size_t dir_idx = (addr >> 25) & (kDirSize - 1);
+        const size_t leaf_idx = (addr >> 16) & (kLeafSize - 1);
+        LeafTable* leaf = root_[dir_idx].load(std::memory_order_acquire);
+        if (!leaf) return false;
+        const PageEntry& entry = leaf->entries[leaf_idx];
+        if (entry.tag != page_tag(addr)) return false;
+        const uint32_t idx = entry.provIndex;
+        if (idx == kInvalidIndex || idx >= provenance_table_.size()) return false;
+        out = provenance_table_[idx];
+        if (path_buf && path_buf_chars > 0) path_buf[0] = L'\0';
+        if (out.path_idx != kInvalidIndex) {
+            if (out.path_idx >= path_table_.size()) return false;
+            const std::wstring& path = path_table_[out.path_idx];
+            if (path.size() + 1 > path_buf_chars) return false;
+            if (path_buf) std::memcpy(path_buf, path.data(), (path.size() + 1) * sizeof(wchar_t));
+        }
+        return true;
+    }
+
+    // (item 5) A page whose read fault was answered with real restreamed bytes: the GPU copy is still valid,
+    // the host now holds good bytes, and the class stays ColdShared (set by recommit_on_fault), so
+    // can_decommit() never selects it again. Only the EvictedRestreamable -> BothClean transition is
+    // allowed here; anything else is a caller bug and is refused.
+    bool mark_restreamed(uintptr_t addr) {
+        PageEntry* entry = get_page(addr);
+        if (!entry || entry->tag != page_tag(addr) || entry->state != PageState::EvictedRestreamable) return false;
+        entry->state = PageState::BothClean;
+        return true;
     }
 
     struct PageStats {
@@ -305,8 +363,20 @@ private:
 
     std::atomic<LeafTable*> root_[kDirSize];
     std::mutex alloc_mutex_;
-    std::mutex prov_mutex_;
+    mutable std::mutex prov_mutex_; // mutable: copy_provenance() locks it from a const method (VEH path)
     std::vector<Provenance> provenance_table_;
+    // (item 5) Stable file keys, deduplicated: one entry per distinct package path (dozens), not per
+    // request (thousands). Provenance.path_idx indexes here. Guarded by prov_mutex_.
+    std::vector<std::wstring> path_table_;
+
+    // Called with prov_mutex_ held. Linear search is fine: distinct paths are few.
+    uint32_t path_index_for(const std::wstring& path) {
+        for (uint32_t i = 0; i < path_table_.size(); ++i) {
+            if (path_table_[i] == path) return i;
+        }
+        path_table_.push_back(path);
+        return static_cast<uint32_t>(path_table_.size() - 1);
+    }
 };
 
 inline PageTable& page_table() { return PageTable::instance(); }

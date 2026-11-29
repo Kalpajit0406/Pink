@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
+#include "console_timer.h"
 #include "mmcss.h"
 #include <objbase.h>
 #include <mmreg.h>
@@ -184,6 +185,7 @@ public:
         period_hns_ = period_hns;
         tick_ = tick;
         context_ = context;
+        oversleep_us_max_ = 0;  // (8) a restarted clock reports its own run
         stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         thread_ = stop_ ? CreateThread(nullptr, 64 * 1024, &PeriodicThread::run, this, 0, nullptr) : nullptr;
         return thread_ != nullptr;
@@ -212,17 +214,40 @@ private:
         int64_t next = qpc_now() + step;
         for (;;) {
             const int64_t now = qpc_now();
-            DWORD wait = 0;
+            // (8) Fractional milliseconds: the old DWORD truncation lost up to 1 ms of the phase
+            // the QPC schedule computed; the timer recovers it, the plain wait truncates as before.
+            double wait_ms = 0.0;
             if (next > now) {
-                wait = static_cast<DWORD>((next - now) * 1000 / f);
-                if (wait > period_ms) wait = period_ms;
+                wait_ms = static_cast<double>(next - now) * 1000.0 / static_cast<double>(f);
+                if (wait_ms > static_cast<double>(period_ms)) wait_ms = static_cast<double>(period_ms);
             }
-            if (WaitForSingleObject(t->stop_, wait) != WAIT_TIMEOUT) break;
+            // (8) High-resolution waitable timer when enabled (LEONIDA_CONSOLE_TIMERS): the QPC
+            // phase logic below is unchanged — only the wake precision changes. The stop event
+            // still wakes the thread immediately (wait_for returns true on stop). Oversleep
+            // (actual minus requested) is counted so the Dell run can A/B the timer against the
+            // plain wait; if oversleep is already <= ~0.3 ms, the timer buys nothing.
+            const int64_t wait_start = qpc_now();
+            const bool stopped =
+                t->timer_.enabled()
+                    ? t->timer_.wait_for(t->stop_, wait_ms)
+                    : WaitForSingleObject(t->stop_, static_cast<DWORD>(wait_ms)) != WAIT_TIMEOUT;
+            if (stopped) break;
+            const int64_t waited_us = (qpc_now() - wait_start) * 1000000 / f;
+            const int64_t requested_us = static_cast<int64_t>(wait_ms * 1000.0);
+            if (waited_us > requested_us) {
+                const uint64_t over = static_cast<uint64_t>(waited_us - requested_us);
+                if (over > t->oversleep_us_max_) t->oversleep_us_max_ = over;
+            }
             if (qpc_now() < next) continue;
             next += step;
             if (next < qpc_now()) next = qpc_now() + step;
             t->tick_(t->context_);
         }
+        // (8) Oversleep evidence, once per clock thread: the number that decides whether the
+        // console timer is worth keeping (<= ~300 us either way means it buys nothing).
+        std::fprintf(stderr, "[rt] silent: periodic thread exit, oversleep max %llu us (console timer %s)\n",
+                     static_cast<unsigned long long>(t->oversleep_us_max_),
+                     t->timer_.enabled() ? "on" : "off");
         timeEndPeriod(1);
         return 0;
     }
@@ -232,6 +257,10 @@ private:
     void* context_ = nullptr;
     HANDLE stop_ = nullptr;
     HANDLE thread_ = nullptr;
+    // (8) High-resolution waitable timer for the periodic wait + the max oversleep it (or the plain
+    // wait, when the timer is off) produced. Reset on start so a restarted clock reports its own run.
+    leonida::ConsoleTimer timer_;
+    uint64_t oversleep_us_max_ = 0;
 };
 
 // ---- IAudioClient3 --------------------------------------------------------------------------------------------

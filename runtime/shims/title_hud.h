@@ -11,6 +11,9 @@
 //   src/memory_figures.h, which the dev overlay (src/dev_overlay.h) shows as well;
 //   graphics and compute pipelines created, and the seconds spent in vkCreate*Pipelines in the last interval,
 //   which is where an inline compile shows up as a hitch (needs LEONIDA_MEM_PROBE, src/mem_probe.h; else "-");
+//   frame generation (Phase 5): generated frames / skipped frames / upscale dispatches captured by the
+//   ffxDispatch hook (src/ffx_frame_capture.h), shown only once any of the three is non-zero —
+//   "FG 0/0/0" would be noise on a machine where frame generation never ran;
 //   time since the first present.
 // The text is set from a thread of its own with SendMessageTimeout, so a busy or hung window thread never holds
 // the present path.
@@ -31,6 +34,7 @@
 #include <thread>
 #include <utility>
 
+#include "../src/ffx_frame_capture.h"
 #include "../src/mem_probe.h"
 #include "../src/memory_figures.h"
 
@@ -83,6 +87,14 @@ public:
             first_present_.store(now.QuadPart, std::memory_order_relaxed);
         }
         presents_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Frame generation (Phase 5): one call per generated frame (true) or per skipped one (false),
+    // from the present path. The upscale-dispatch count comes from the capture directly (the
+    // hook's liveness signal: dispatches > 0 with generated == skipped == 0 means the hook is
+    // installed and capturing but the stage never generated — the shaders are not ready yet).
+    void note_framegen(bool generated) {
+        (generated ? fg_generated_ : fg_skipped_).fetch_add(1, std::memory_order_relaxed);
     }
 
     // DXGI's figures as a budget. A local segment with no usage or no budget is how Wine's stub answers (a process
@@ -170,6 +182,18 @@ private:
             const std::int64_t first = first_present_.load(std::memory_order_relaxed);
             const unsigned up = first ? unsigned((now.QuadPart - first) / frequency_.QuadPart) : 0;
 
+            // Frame generation: generated / skipped / upscale dispatches captured. Shown only once
+            // any of the three is non-zero, so the title bar is unchanged on a machine where frame
+            // generation never ran.
+            wchar_t fg[64] = L"";
+            const std::uint64_t fg_gen = fg_generated_.load(std::memory_order_relaxed);
+            const std::uint64_t fg_skip = fg_skipped_.load(std::memory_order_relaxed);
+            const std::uint64_t fg_up = leonida::ffx_frame_capture().upscale_dispatches();
+            const bool show_fg = fg_gen || fg_skip || fg_up;
+            if (show_fg)
+                std::swprintf(fg, 64, L"FG %llu gen, %llu skip, %llu up", (unsigned long long)fg_gen,
+                              (unsigned long long)fg_skip, (unsigned long long)fg_up);
+
             // No present in this interval: how long since the last one, which tells a hang from a slow frame.
             wchar_t frame[128];
             const std::int64_t last_present = last_present_.load(std::memory_order_relaxed);
@@ -186,8 +210,12 @@ private:
             const std::wstring prefix = caption_.empty() ? std::wstring(L"Leonida") : caption_;
 
             wchar_t text[768];
-            std::swprintf(text, 768, L"%ls | %ls | %ls | %ls | %ls | %u:%02u", prefix.c_str(), frame, memory.c_str(),
-                          video.c_str(), pipelines, up / 60, up % 60);
+            if (show_fg)
+                std::swprintf(text, 768, L"%ls | %ls | %ls | %ls | %ls | %ls | %u:%02u", prefix.c_str(), frame,
+                              memory.c_str(), video.c_str(), pipelines, fg, up / 60, up % 60);
+            else
+                std::swprintf(text, 768, L"%ls | %ls | %ls | %ls | %ls | %u:%02u", prefix.c_str(), frame,
+                              memory.c_str(), video.c_str(), pipelines, up / 60, up % 60);
             static bool shown = false;
             if (!shown) {  // one line, so a log shows what the title bar carries
                 shown = true;
@@ -245,6 +273,7 @@ private:
     LARGE_INTEGER frequency_{};
     std::atomic<std::int64_t> last_present_{0}, first_present_{0}, worst_gap_{0};
     std::atomic<std::uint64_t> presents_{0};
+    std::atomic<std::uint64_t> fg_generated_{0}, fg_skipped_{0};
     std::atomic<std::int64_t> gaps_[256]{};
     std::atomic<std::uint32_t> gap_head_{0};
 };

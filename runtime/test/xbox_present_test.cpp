@@ -1379,6 +1379,20 @@ int main() {
             EXPECT(region_is(frame, 0, 0, width, height, {51, 153, 230}));
             std::printf("no tearing mode (LEONIDA_PRESENT_NO_TEAR): late frame waits for the vblank: ok\n");
         }
+        // Unpaced under NO_TEAR: the swapchain's base mode is never IMMEDIATE (Bypass A — an unpaced present used
+        // to flip it to IMMEDIATE, and every frame tore until a paced present flipped it back). On a surface
+        // without MAILBOX this is FIFO; with MAILBOX it is MAILBOX. Pre-fix this failed on a surface that lists
+        // IMMEDIATE and no MAILBOX.
+        {
+            _putenv_s("LEONIDA_PRESENT_NO_TEAR", "1");
+            auto unpaced = rt::d3d12::create_window_presenter(inner, window);
+            _putenv_s("LEONIDA_PRESENT_NO_TEAR", "");
+            EXPECT(unpaced && unpaced->enable_capture());
+            EXPECT(unpaced->no_tear());
+            EXPECT(SUCCEEDED(unpaced->present_blank(0)));  // no interval registered: unpaced
+            EXPECT(unpaced->present_mode() != VK_PRESENT_MODE_IMMEDIATE_KHR);
+            std::printf("unpaced under LEONIDA_PRESENT_NO_TEAR: base mode is not IMMEDIATE: ok\n");
+        }
         // The device a title holds is the Xbox-ABI proxy, not `inner`: the presenter comes from it all the same
         // (D3D-414: it used to be null, with nothing in the log).
         {

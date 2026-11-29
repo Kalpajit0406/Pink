@@ -18,6 +18,7 @@
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
 
+#include "console_timer.h"
 #include "mmcss.h"
 
 #include <algorithm>
@@ -374,6 +375,47 @@ constexpr std::size_t kXmaSubframeSamples = 128;
 constexpr std::size_t kXmaFrameSamples = 512;
 constexpr uint32_t kXmaErrorInputInvalid = 4;
 
+// (7) Pump time-slicing: one pump_all() tick fills at most 8 blocks per voice (a voice with a full
+// ring costs ~0, a starved one costs up to 31 blocks x 16 packets today), at most 32 packet decodes
+// across all voices, and at most 1 ms of wall clock — the rest waits for the next 2 ms tick. A ring
+// refilled over 2-3 ticks stays ahead of consumption (one block is ~2.67 ms of audio). All three
+// numbers are starting points to validate from the pump counters (mean/max pump duration, packets,
+// voices visited), not measured optima: the per-packet decode cost is unmeasured.
+constexpr std::size_t kXmaBlocksPerVoicePerTick = 8;
+
+// (7) LEONIDA_XMA_WORKERS (default 2, clamped 1..8): 2 roughly halves fill time with minimal
+// apu_span contention on this 10-core machine, which also runs the title, render, and DStorage
+// threads — audio should not take more. Tune from the counters, not from theory.
+uint32_t xma_workers() {
+    static const uint32_t workers = [] {
+        const char* v = std::getenv("LEONIDA_XMA_WORKERS");
+        if (!v) return 2u;
+        const long n = std::strtol(v, nullptr, 10);
+        if (n < 1) return 1u;
+        if (n > 8) return 8u;
+        return static_cast<uint32_t>(n);
+    }();
+    return workers;
+}
+uint32_t xma_pump_packet_budget() {
+    static const uint32_t budget = [] {
+        const char* v = std::getenv("LEONIDA_XMA_PUMP_PACKET_BUDGET");
+        if (!v) return 32u;
+        const long n = std::strtol(v, nullptr, 10);
+        return n < 1 ? 1u : static_cast<uint32_t>(n);
+    }();
+    return budget;
+}
+uint32_t xma_pump_ms() {
+    static const uint32_t ms = [] {
+        const char* v = std::getenv("LEONIDA_XMA_PUMP_MS");
+        if (!v) return 1u;
+        const long n = std::strtol(v, nullptr, 10);
+        return n < 1 ? 1u : static_cast<uint32_t>(n);
+    }();
+    return ms;
+}
+
 #if defined(LEONIDA_HAVE_XMA2_DECODER)
 constexpr uint32_t kXmaRates[4] = {24000, 32000, 44100, 48000};
 struct Xma2DecoderFree {
@@ -672,16 +714,42 @@ private:
         ctx.set_field(4, 31, 1, (retired & (1u << (20 + other))) != 0 ? other : 0u);
     }
 
-    static void pump_voice(XmaContextView ctx, XmaVoice& voice) {
+    // (7) Time-sliced: fills at most kXmaBlocksPerVoicePerTick blocks for this voice, at most the
+    // shared packet budget, and only until tick_deadline_. Returns early with the ring partially
+    // filled when any bound is hit — the next tick resumes it (the round-robin cursor in pump_all
+    // means a cut-short tick does not re-pump the early voices first). A member now (was static):
+    // the budget lives in the engine.
+    void pump_voice(XmaContextView ctx, XmaVoice& voice) {
         const uint32_t size = ctx.field(0, 22, 5);
         if (size == 0 || ctx.field(1, 31, 1) == 0) return;
         auto* ring = apu_span(ctx.get(7), size * kXmaBlockBytes);
         if (!ring) return;
 
         for (uint32_t blocks = 0; blocks < size && ctx.field(1, 31, 1) == 1; ++blocks) {
+            if (blocks >= kXmaBlocksPerVoicePerTick) {
+                // One voice must not monopolise a tick: the rest of its ring waits for the next one.
+                budget_exhaustions_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (std::chrono::steady_clock::now() >= tick_deadline_) {
+                budget_exhaustions_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             int decode_guard = 0;
             while (voice.queued_samples() < kXmaSamplesPerBlock && decode_guard++ < 16) {
+                // The shared packet budget is claimed atomically: fetch_sub returns the value
+                // BEFORE the decrement, so exactly `budget` workers ever see a positive value
+                // and the counter can never wrap to UINT32_MAX (review F3 — the old
+                // load()==0-then-fetch_sub let two workers both see 1 and both subtract).
+                // The deadline above is the hard backstop.
+                const uint32_t prev = packets_left_.fetch_sub(1, std::memory_order_relaxed);
+                if (prev == 0) {
+                    packets_left_.fetch_add(1, std::memory_order_relaxed);  // undo the wrap
+                    budget_exhaustions_.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
                 if (!decode_one_packet(ctx, voice)) break;
+                packets_decoded_.fetch_add(1, std::memory_order_relaxed);
             }
             if (voice.queued_samples() == 0) return;
 
@@ -706,21 +774,131 @@ private:
         }
     }
 
-    void pump_all() {
+    // One voice's pump with the bad_alloc retirement, shared by the serial and the pooled paths.
+    // The caller holds the voice's slot mutex; voices_ is stable (the coordinator holds the shared
+    // table lock for the whole tick), so no table lock is taken here.
+    void pump_voice_guarded(uint32_t index) {
+        auto& voice = voices_[index]->voice;
+        if (!voice) return;
+        auto ctx = context_locked(index);
+        try {
+            pump_voice(ctx, *voice);
+        } catch (const std::bad_alloc&) {
+            // Only this voice failed. Retire it and allow the title to enable it again.
+            voice.reset();
+            active_count_.fetch_sub(1, std::memory_order_relaxed);
+            ctx.set_field(2, 26, 6, kXmaErrorInputInvalid | 32u);
+        }
+        voices_visited_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool budget_exhausted() const {
+        return packets_left_.load(std::memory_order_relaxed) == 0 ||
+               std::chrono::steady_clock::now() >= tick_deadline_;
+    }
+
+    // (7) One pump tick: fills the enabled voices' rings, time-sliced (32 packets / 1 ms / 8 blocks
+    // per voice) and, with LEONIDA_XMA_WORKERS > 1, across a pool of workers. The coordinator holds
+    // the shared table lock for the whole tick, so voices_ is stable and the pool workers take only
+    // the per-voice slot mutex. Per-voice single-worker ordering holds by construction: a voice is
+    // claimed once per tick (atomic cursor in the pooled path, the serial loop in the single path),
+    // and its packets decode in stream order. The 2 ms cadence and wake logic live in worker_loop;
+    // this only changes how a tick executes, not when. `stop` lets a mid-tick stop abandon the
+    // barrier instead of waiting for a pool that is being torn down (see stop_worker).
+    void pump_all(std::stop_token stop) {
         std::shared_lock table_lock(table_mutex_);
         if (!array_) return;
-        for (std::size_t i = 0; i < voices_.size(); ++i) {
-            std::lock_guard slot_lock(voices_[i]->mutex);
-            auto& voice = voices_[i]->voice;
-            if (!voice) continue;
-            auto ctx = context_locked(static_cast<uint32_t>(i));
-            try {
-                pump_voice(ctx, *voice);
-            } catch (const std::bad_alloc&) {
-                // Only this voice failed. Retire it and allow the title to enable it again.
-                voice.reset();
-                active_count_.fetch_sub(1, std::memory_order_relaxed);
-                ctx.set_field(2, 26, 6, kXmaErrorInputInvalid | 32u);
+        const auto tick_start = std::chrono::steady_clock::now();
+        packets_left_.store(xma_pump_packet_budget(), std::memory_order_relaxed);
+        tick_deadline_ = tick_start + std::chrono::milliseconds(xma_pump_ms());
+        const std::size_t n = voices_.size();
+        if (n == 0) return;
+        if (pool_size_.load(std::memory_order_relaxed) <= 1) {
+            pump_all_serial(n);
+            return;
+        }
+        // Pooled path: claim voices dynamically (fetch_add over the tick's indices, starting at the
+        // round-robin cursor). Dynamic claim beats static stride sharding because voice costs are
+        // uneven — a voice with a full ring costs ~0, a starved one up to 128 packets.
+        {
+            const std::lock_guard dispatch_lock(dispatch_mutex_);
+            claim_cursor_.store(0, std::memory_order_relaxed);
+            dispatch_voice_count_.store(n, std::memory_order_relaxed);
+            dispatch_abort_.store(false, std::memory_order_relaxed);
+            workers_done_ = 0;
+            ++dispatch_generation_;
+        }
+        dispatch_cv_.notify_all();
+        {
+            std::unique_lock dispatch_lock(dispatch_mutex_);
+            done_cv_.wait(dispatch_lock, stop, [this] {
+                return stop.stop_requested() ||
+                       workers_done_ >= pool_size_.load(std::memory_order_relaxed);
+            });
+            if (stop.stop_requested()) {
+                // Abandon the tick: the pool workers finish their current voice (bounded by the
+                // budget), see the abort, and report done; nobody waits on the barrier afterwards.
+                dispatch_abort_.store(true, std::memory_order_relaxed);
+                dispatch_cv_.notify_all();
+                return;
+            }
+        }
+        // Resume after the last voice claimed this tick (a cut-short tick does not re-pump the early
+        // voices first). A fully-claimed tick wraps the cursor back to where it started.
+        const std::size_t claimed = std::min(claim_cursor_.load(std::memory_order_relaxed), n);
+        next_voice_.store((next_voice_.load(std::memory_order_relaxed) + claimed) % n,
+                          std::memory_order_relaxed);
+    }
+
+    // Single-worker tick: the voices in round-robin order from the cursor, stopping early when the
+    // budget is spent. The cursor resumes after the last voice pumped.
+    void pump_all_serial(std::size_t n) {
+        std::size_t resume = next_voice_.load(std::memory_order_relaxed);
+        for (std::size_t k = 0; k < n; ++k) {
+            const std::size_t i = (next_voice_.load(std::memory_order_relaxed) + k) % n;
+            if (budget_exhausted()) break;
+            {
+                std::lock_guard slot_lock(voices_[i]->mutex);
+                pump_voice_guarded(static_cast<uint32_t>(i));
+            }
+            resume = (i + 1) % n;
+            if (budget_exhausted()) break;
+        }
+        next_voice_.store(resume, std::memory_order_relaxed);
+    }
+
+    // (7) One pooled pump worker: waits for a new dispatch generation, claims voices until the
+    // cursor is exhausted, the budget is spent, or the dispatch is aborted, then reports done.
+    // Each worker owns its stop_token, so a stop only ever reaches the thread it was sent to.
+    void pump_worker_loop(std::stop_token stop) {
+        const leonida::MmcssAudioThread mmcss;  // every pump thread gets the audio boost
+        std::size_t seen_generation = 0;
+        for (;;) {
+            {
+                std::unique_lock dispatch_lock(dispatch_mutex_);
+                dispatch_cv_.wait(dispatch_lock, stop, [this, &seen_generation] {
+                    return stop.stop_requested() || dispatch_generation_ != seen_generation;
+                });
+                if (stop.stop_requested()) return;
+                seen_generation = dispatch_generation_;
+            }
+            for (;;) {
+                if (dispatch_abort_.load(std::memory_order_relaxed)) break;
+                if (budget_exhausted()) break;
+                const std::size_t k = claim_cursor_.fetch_add(1, std::memory_order_relaxed);
+                if (k >= dispatch_voice_count_.load(std::memory_order_relaxed)) break;
+                const std::size_t i = (next_voice_.load(std::memory_order_relaxed) + k) %
+                                      dispatch_voice_count_.load(std::memory_order_relaxed);
+                {
+                    std::lock_guard slot_lock(voices_[i]->mutex);
+                    pump_voice_guarded(static_cast<uint32_t>(i));
+                }
+            }
+            {
+                const std::lock_guard dispatch_lock(dispatch_mutex_);
+                if (++workers_done_ >= pool_size_.load(std::memory_order_relaxed)) {
+                    done_cv_.notify_one();
+                }
             }
         }
     }
@@ -730,7 +908,29 @@ private:
         if (!worker_.joinable()) {
             worker_ = std::jthread([this](std::stop_token stop) { worker_loop(stop); });
         }
+        // (7) The pump pool is created once, with the coordinator. With LEONIDA_XMA_WORKERS == 1
+        // there is no pool and the coordinator pumps directly (today's path, time-sliced).
+        if (pump_workers_.empty() && xma_workers() > 1) {
+            const uint32_t workers = xma_workers();
+            try {
+                for (uint32_t w = 0; w < workers; ++w) {
+                    pump_workers_.emplace_back(
+                        [this](std::stop_token stop) { pump_worker_loop(stop); });
+                }
+                pool_size_.store(workers, std::memory_order_relaxed);
+            } catch (...) {
+                // Thread creation failed part-way: keep the workers that started (pool_size_ counts
+                // only those) and let the coordinator pump with them; a zero pool falls back to the
+                // serial path. Nothing here may throw into the title.
+                pool_size_.store(static_cast<std::size_t>(pump_workers_.size()),
+                                 std::memory_order_relaxed);
+                std::fprintf(stderr, "[rt] xma: pump pool only reached %zu workers\n",
+                             pump_workers_.size());
+            }
+        }
         wake_requested_ = true;
+        if (!wake_event_) wake_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (wake_event_) SetEvent(wake_event_);
         worker_cv_.notify_one();
     }
 
@@ -738,14 +938,45 @@ private:
     // sent to; a worker started after this call is unaffected by it.
     void stop_worker() {
         std::jthread to_join;
+        std::vector<std::jthread> pool_to_join;
         {
             std::lock_guard lock(worker_mutex_);
-            if (!worker_.joinable()) return;
-            worker_.request_stop();
-            worker_cv_.notify_all();
-            to_join = std::move(worker_);
+            if (worker_.joinable()) {
+                worker_.request_stop();
+                worker_cv_.notify_all();
+                to_join = std::move(worker_);
+            }
+            // (7) Stop the pool first in request order: the coordinator may be waiting on the
+            // dispatch barrier, and its wait wakes on its own stop_token (see pump_all) — but the
+            // pool workers only leave their generation wait on theirs, so request both. The pool
+            // threads are joined after the coordinator: a worker may still be finishing one voice
+            // (bounded by the budget) when the coordinator returns.
+            for (auto& w : pump_workers_) {
+                if (w.joinable()) {
+                    w.request_stop();
+                    pool_to_join.push_back(std::move(w));
+                }
+            }
+            pump_workers_.clear();
+            // The pool is gone: a later ensure_worker_and_wake() with LEONIDA_XMA_WORKERS == 1 must
+            // take the serial path, not wait on a barrier for workers that no longer exist.
+            pool_size_.store(0, std::memory_order_relaxed);
         }
+        dispatch_cv_.notify_all();  // wake any pool worker waiting for a generation
+        // (8) Wake the timer wait too: the coordinator observes stop at the loop top after the
+        // wait returns, so without this it would sleep the full 2 ms before exiting.
+        if (wake_event_) SetEvent(wake_event_);
         if (to_join.joinable()) to_join.join();
+        for (auto& w : pool_to_join) {
+            if (w.joinable()) w.join();
+        }
+        // (8) The coordinator has exited, so the wake event is no longer waited on; close it here
+        // (a later ensure_worker_and_wake recreates it). Guarded: stop_worker runs on every
+        // unbind, including ones where ensure never ran.
+        if (wake_event_) {
+            CloseHandle(wake_event_);
+            wake_event_ = nullptr;
+        }
     }
 
     void worker_loop(std::stop_token stop) {
@@ -771,7 +1002,47 @@ private:
                 wake_requested_ = false;
             }
 
-            pump_all();
+            const auto tick_start = std::chrono::steady_clock::now();
+            pump_all(stop);
+            // (7) Pump timing + counters: the tuning evidence for the worker count and the budgets.
+            // Mean/max tick duration, packets decoded, voices visited, budget exhaustions — one line
+            // every 30 s of active pumping, so the Dell run can read them off the log.
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const uint64_t us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(now - tick_start).count());
+                pump_us_total.fetch_add(us, std::memory_order_relaxed);
+                pump_ticks.fetch_add(1, std::memory_order_relaxed);
+                uint64_t prev = pump_us_max.load(std::memory_order_relaxed);
+                while (us > prev &&
+                       !pump_us_max.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {
+                }
+                if (last_counter_log_ == std::chrono::steady_clock::time_point{}) {
+                    last_counter_log_ = now;
+                } else if (now - last_counter_log_ >= std::chrono::seconds(30)) {
+                    last_counter_log_ = now;
+                    const uint64_t ticks = pump_ticks.load(std::memory_order_relaxed);
+                    const uint64_t total = pump_us_total.load(std::memory_order_relaxed);
+                    std::fprintf(stderr,
+                                 "[rt] xma: pump ticks %llu, mean %.1f us, max %llu us, packets %llu, "
+                                 "voices %llu, budget-exhaustions %llu, workers %zu, oversleep max "
+                                 "timer %llu us / cv %llu us (console timer %s)\n",
+                                 static_cast<unsigned long long>(ticks),
+                                 ticks ? static_cast<double>(total) / static_cast<double>(ticks) : 0.0,
+                                 static_cast<unsigned long long>(
+                                     pump_us_max.load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(
+                                     packets_decoded_.load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(
+                                     voices_visited_.load(std::memory_order_relaxed)),
+                                 static_cast<unsigned long long>(
+                                     budget_exhaustions_.load(std::memory_order_relaxed)),
+                                 pool_size_.load(std::memory_order_relaxed),
+                                 static_cast<unsigned long long>(timer_oversleep_us_max_),
+                                 static_cast<unsigned long long>(cv_oversleep_us_max_),
+                                 console_timer_.enabled() ? "on" : "off");
+                }
+            }
 
             std::unique_lock lock(worker_mutex_);
             if (stop.stop_requested()) {
@@ -779,9 +1050,38 @@ private:
                 return;
             }
             if (!wake_requested_ && active_count_.load(std::memory_order_relaxed) > 0) {
-                // One 256-byte output block lasts ~2.67 ms at 48 kHz mono.
-                worker_cv_.wait_for(lock, stop, std::chrono::milliseconds(2),
-                                    [this]() { return wake_requested_; });
+                // One 256-byte output block lasts ~2.67 ms at 48 kHz mono. The interval stays 2 ms;
+                // only the wait primitive changes (8). Both paths count max oversleep (actual minus
+                // requested, timeout only) so the Dell run can A/B the timer against the CV wait.
+                const auto wait_start = std::chrono::steady_clock::now();
+                if (console_timer_.enabled() && wake_event_) {
+                    // High-resolution waitable timer on {wake_event_, timer} with the mutex
+                    // released, like a CV wait. The manual-reset event stays set until consumed,
+                    // so a wake set before the wait (or by stop_worker) is never lost; stop is
+                    // observed at the loop top after the wait returns.
+                    lock.unlock();
+                    const bool woke = console_timer_.wait_for(wake_event_, 2.0);
+                    lock.lock();
+                    ResetEvent(wake_event_);  // consume the signal; wake_requested_ is the state
+                    const uint64_t waited_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - wait_start)
+                            .count());
+                    if (!woke && waited_us > 2000 && waited_us - 2000 > timer_oversleep_us_max_) {
+                        timer_oversleep_us_max_ = waited_us - 2000;
+                    }
+                } else {
+                    const bool pred = worker_cv_.wait_for(lock, stop, std::chrono::milliseconds(2),
+                                                          [this]() { return wake_requested_; });
+                    const uint64_t waited_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - wait_start)
+                            .count());
+                    if (!pred && !stop.stop_requested() && waited_us > 2000 &&
+                        waited_us - 2000 > cv_oversleep_us_max_) {
+                        cv_oversleep_us_max_ = waited_us - 2000;
+                    }
+                }
             }
         }
         timeEndPeriod(1);
@@ -796,6 +1096,47 @@ private:
     std::condition_variable_any worker_cv_;
     std::jthread worker_;
     bool wake_requested_ = false;
+
+    // (8) Console timer for the 2 ms active wait + the manual-reset wake event it waits on. The
+    // event is created in ensure_worker_and_wake (once) and closed in stop_worker (after the joins);
+    // it is set whenever wake_requested_ is set, and by stop_worker so the timer wait wakes
+    // immediately on stop instead of running the full 2 ms. The oversleep maxima are coordinator-
+    // thread only (written in worker_loop, read in its 30 s summary line).
+    leonida::ConsoleTimer console_timer_;
+    HANDLE wake_event_ = nullptr;
+    uint64_t timer_oversleep_us_max_ = 0;
+    uint64_t cv_oversleep_us_max_ = 0;
+
+    // (7) Time-slicing + multi-worker pump state. The tick budget (packets_left_ / tick_deadline_)
+    // is set by the coordinator at the start of each pump_all() and shared by every worker in the
+    // tick; the round-robin cursor (next_voice_) resumes after the last voice a cut-short tick
+    // pumped. Counters are the tuning evidence (mean/max pump duration, packets, voices visited,
+    // budget exhaustions) — logged by worker_loop every 30 s of active pumping. The pool is created
+    // once, lazily, by ensure_worker_and_wake(); pool_size_ is atomic because pump_all() reads it
+    // without worker_mutex_ (the coordinator never holds it during a tick) while stop_worker()
+    // tears the pool down under it. dispatch_voice_count_ / next_voice_ / dispatch_abort_ are
+    // atomic for the same reason: the coordinator writes them, the pool reads them mid-tick, and
+    // the barrier (all workers reported done) is what orders the next tick's writes.
+    std::atomic<std::size_t> next_voice_{0};
+    std::atomic<std::uint32_t> packets_left_{0};
+    std::chrono::steady_clock::time_point tick_deadline_{};
+    std::atomic<std::uint64_t> pump_us_max{0};
+    std::atomic<std::uint64_t> pump_us_total{0};
+    std::atomic<std::uint64_t> pump_ticks{0};
+    std::atomic<std::uint64_t> packets_decoded_{0};
+    std::atomic<std::uint64_t> voices_visited_{0};
+    std::atomic<std::uint64_t> budget_exhaustions_{0};
+    std::chrono::steady_clock::time_point last_counter_log_{};
+    std::vector<std::jthread> pump_workers_;
+    std::atomic<std::size_t> pool_size_{0};
+    std::mutex dispatch_mutex_;
+    std::condition_variable dispatch_cv_;
+    std::condition_variable done_cv_;
+    std::size_t dispatch_generation_ = 0;
+    std::atomic<std::size_t> dispatch_voice_count_{0};
+    std::atomic<std::size_t> claim_cursor_{0};
+    std::atomic<bool> dispatch_abort_{false};
+    std::size_t workers_done_ = 0;  // guarded by dispatch_mutex_
 };
 
 XmaEngine g_xma_engine;
