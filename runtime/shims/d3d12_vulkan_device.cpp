@@ -2,6 +2,17 @@
 #include "../src/nvidia_drs.h"
 #include "../src/sotm_accounting.h"
 #include "../src/sotm_budget.h"
+#include "../src/card_buffers.h"    // round 3 cluster C (#4 card buffers, #6 RO registry)
+#include "../src/upload_ahead.h"    // round 3 cluster C (#10)
+#include "../src/texback_census.h"  // round 3 cluster C (#27)
+#include "../src/wc_measure.h"      // round 3 cluster C (#28)
+// (round3 cluster B) Memory admission: commit gates + OOM backoff, pagefile-
+// growth-aware commit, host-side idle sweep. Pure logic; the Windows sampling
+// in pagefile_commit.h is _WIN32-guarded, so this file's Linux host build is
+// unaffected (d3d12_vulkan_device.cpp itself is Windows-only anyway).
+#include "../src/commit_gates.h"
+#include "../src/host_idle_sweep.h"
+#include "../src/pagefile_commit.h"
 #include "../src/sotm_page_table.h"
 #include "../src/fault_worker.h"
 // A Vulkan-backed ID3D12Device (PC ABI) for the Xbox-ABI device proxy (d3d12_xs_device.cpp) to forward to.
@@ -2454,6 +2465,45 @@ UnboundTsharpTracker& unbound_tsharp_tracker() {
     return tracker;
 }
 
+// Round 3 cluster C: process-wide singletons for the GPU-side data
+// paths. Function-statics (the file's own unbound_tsharp_tracker pattern),
+// so no class definition changes: DeviceState methods call these, the
+// outer Device methods call these, and the registries stay live for the
+// run. All four are bookkeeping + measurement only -- none of them changes
+// what the GPU does until its flag is on, and the card-side compare
+// dispatch itself is still remaining work (see card_buffers.h).
+leonida::card_buffers::CardRegistry& card_registry() {
+    // The cap comes from the probed budget (LEONIDA_MAX_VRAM_MB, as
+    // published by the round-2 DXGI probe; 6144 on the Dell). The value is
+    // treated as MiB, the same unit the fork's DXGI budget is in, so the
+    // 18% rule gives ~942 MiB on Pink's 5,233 budget. When the probe has
+    // not published (unset/0) the budget is unknown and the fork's
+    // (512 KiB, 512 MiB) fallback applies.
+    static leonida::card_buffers::CardRegistry registry{[] {
+        const char* v = std::getenv("LEONIDA_MAX_VRAM_MB");
+        const std::uint64_t mb = v && *v ? std::strtoull(v, nullptr, 10) : 0;
+        const auto [min_bytes, max_bytes] = leonida::card_buffers::resolve_card_limits(mb, mb != 0);
+        (void)min_bytes;  // the minimum is consulted at try_card time, not here
+        return max_bytes;
+    }()};
+    return registry;
+}
+
+leonida::upload_ahead::Picker& upload_ahead_picker() {
+    static leonida::upload_ahead::Picker picker(leonida::upload_ahead::caps_from_env());
+    return picker;
+}
+
+leonida::wc_measure::Measure& wc_measure() {
+    static leonida::wc_measure::Measure measure;
+    return measure;
+}
+
+leonida::texback_census::Census& texback_census() {
+    static leonida::texback_census::Census census;
+    return census;
+}
+
 // What a device's children need from it, kept apart from the COM class so children can hold a plain pointer.
 class Resource;
 struct DeviceState {
@@ -3170,6 +3220,27 @@ struct DeviceState {
         std::uint64_t lo = 0, hi = 0;
         if (!leonida::title_va_aliases().title_memory(va, lo, hi) || va >= hi) return;
         const std::uint64_t end = va + std::min(bytes, hi - va);
+        // Round 3 cluster C (#4, #6): the declared range also feeds the
+        // card-side buffer registry (dirty ranges for the pre-submission
+        // copy to the card) and, in CHECK mode, the RO census. Placed
+        // before the merge logic so every exit path records it -- a range
+        // merged into a neighbour is still a declared write. No lock is
+        // held here (title_write_back_mutex is taken below), so the
+        // registry locks cannot order against it.
+        card_registry().note_declared_write(va, end - va);
+        if (leonida::gpu_ro::gpu_ro_check_enabled()) {
+            const std::uint64_t ro_bytes = leonida::gpu_ro::overlap_bytes(va, end - va);
+            if (ro_bytes) {
+                static std::atomic<std::uint64_t> ro_warned{0};
+                const std::uint64_t n = ro_warned.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 16 || (n & (n - 1)) == 0)
+                    std::fprintf(stderr,
+                                 "[rt] gpu_ro_check: declared GPU write 0x%llx..0x%llx overlaps %llu bytes of "
+                                 "GPU-read-only ranges (hit %llu; expect 0 -- clipping stays OFF)\\n",
+                                 static_cast<unsigned long long>(va), static_cast<unsigned long long>(end),
+                                 static_cast<unsigned long long>(ro_bytes), static_cast<unsigned long long>(n));
+            }
+        }
         std::lock_guard lock(title_write_back_mutex);
         auto it = title_write_back.lower_bound(va);
         if (it != title_write_back.begin()) {
@@ -3236,13 +3307,81 @@ struct DeviceState {
                     written += bytes;
                     ranges += bytes != 0;
                 }
+        // Round 3 cluster C (#27, #28): measure what the copy-back cost,
+        // and check the merge against the RO registry. This runs once per
+        // refresh (one submission's worth of finished ranges), outside
+        // title_write_back_mutex. The WC measurement counts DECLARED
+        // ranges offered to the copy-back, split by VirtualQuery
+        // PAGE_WRITECOMBINE -- the volume a wc_no_back rule would skip --
+        // not the post-filter bytes (the `written` total below is that).
+        // The texback census needs the registry, so it takes
+        // title_texture_mutex with try_lock and only when this thread is
+        // not already inside it (t_in_title_textures): a missed pass is
+        // a missed census sample, never a deadlock.
+        if (leonida::wc_measure::wc_measure_enabled()) {
+            for (const auto& [begin, end] : finished) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                const bool is_wc = VirtualQuery(reinterpret_cast<const void*>(begin), &mbi, sizeof(mbi)) != 0 &&
+                                   (mbi.Protect & PAGE_WRITECOMBINE) != 0;
+                wc_measure().note_range(end - begin, is_wc);
+            }
+            wc_measure().refresh_end();
+        }
+        if (leonida::gpu_ro::gpu_ro_check_enabled()) {
+            for (const auto& [begin, end] : finished) {
+                const std::uint64_t ro_bytes = leonida::gpu_ro::overlap_bytes(begin, end - begin);
+                if (ro_bytes) {
+                    static std::atomic<std::uint64_t> ro_merge_warned{0};
+                    const std::uint64_t n = ro_merge_warned.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 16 || (n & (n - 1)) == 0)
+                        std::fprintf(stderr,
+                                     "[rt] gpu_ro_check: GPU write merged into 0x%llx..0x%llx overlaps %llu bytes "
+                                     "of GPU-read-only ranges (hit %llu; expect 0 -- clipping stays OFF)\\n",
+                                     static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end),
+                                     static_cast<unsigned long long>(ro_bytes),
+                                     static_cast<unsigned long long>(n));
+                }
+            }
+        }
+        if (leonida::texback_census::texback_census_enabled() && !t_in_title_textures) {
+            std::unique_lock tex_lock(title_texture_mutex, std::try_to_lock);
+            if (tex_lock.owns_lock()) {
+                for (const auto& [begin, end] : finished) {
+                    texture_ranges.overlapping(begin, end, [&](std::uint64_t key) {
+                        const auto it = title_textures.find(key);
+                        if (it == title_textures.end() || !it->second) return;
+                        const TitleTexture& t = *it->second;
+                        if (!t.layout_known || !t.layout.layout.size) return;
+                        const std::uint64_t tex_begin = t.cpu;
+                        const std::uint64_t tex_end = t.cpu + t.layout.layout.size;
+                        const std::uint64_t lo = (std::max)(begin, tex_begin);
+                        const std::uint64_t hi = (std::min)(end, tex_end);
+                        if (lo >= hi) return;
+                        // Kind as the fork keys it: "<width>x<height>f<format>".
+                        // desc words are the ResourceDesc (dimension, width,
+                        // height, depth, mips, format, ...).
+                        const std::string kind = std::to_string(t.desc[1]) + "x" + std::to_string(t.desc[2]) +
+                                                 "f" + std::to_string(t.desc[5]);
+                        texback_census().note_writeback(key, kind, hi - lo);
+                    });
+                }
+            }
+        }
         title_write_back_total += written;
         if (!written) return;
-        if (++title_write_back_calls <= 4 || !(title_write_back_calls & (title_write_back_calls - 1)))
+        if (++title_write_back_calls <= 4 || !(title_write_back_calls & (title_write_back_calls - 1))) {
             std::fprintf(stderr, "[rt] d3d12: %llu KiB of the GPU's writes in %llu reached range(s) went back to the "
                                  "title's pages (%llu KiB so far)\n",
                          static_cast<unsigned long long>(written >> 10), static_cast<unsigned long long>(ranges),
                          static_cast<unsigned long long>(title_write_back_total >> 10));
+            // Round 3 cluster C (#4, #27, #28): the same throttle prints
+            // the card-buffer, texback-census and WC-measure summaries
+            // (each prints nothing until it has data).
+            char line[1024];
+            if (card_registry().summary(line, sizeof(line))) std::fputs(line, stderr);
+            if (texback_census().summary(line, sizeof(line))) std::fputs(line, stderr);
+            if (wc_measure().summary(line, sizeof(line))) std::fputs(line, stderr);
+        }
     }
 
     // A stream pool's address (a CPU view paired with a GPU-only alias). Rule B
@@ -14012,6 +14151,11 @@ struct TitleTexture {
     std::uint32_t first_mip = 0;
     bool handed_off = false;
     std::uint64_t last_used_ms = 0;
+    // Round 3 cluster C (#10): steady-clock milliseconds at registration,
+    // for the upload-ahead picker ("created <1 s ago"). Set in
+    // register_title_texture; never reset (a re-registered texture is a
+    // new candidate only if it was never asked for an upload).
+    std::uint64_t created_ms = 0;
     std::uint64_t fills = 0;
 };
 
@@ -14950,12 +15094,25 @@ public:
             char text[32] = {};
             size_t length = 0;
             const bool present = getenv_s(&length, text, "LEONIDA_PIPELINE_THREADS") == 0 && length > 1;
+            // Fork formula (round 3, #16; review fix F5): two thirds of the
+            // logical processors, three quarters clamped 2..8 on limited RAM
+            // (<= 32 GiB host RAM — the Dell's 24 GiB counts). The asked value
+            // is LEONIDA_PIPELINE_THREADS, clamped 1..64. pipeline_threads()
+            // is kept for the invalid-input warning only; the count comes from
+            // pipeline_worker_count(). On the Dell both give 8.
             const auto threads = leonida::pipeline_threads(present ? text : "", std::thread::hardware_concurrency());
+            std::uint64_t total_phys = 0;
+            MEMORYSTATUSEX mem_status{};
+            mem_status.dwLength = sizeof(mem_status);
+            if (GlobalMemoryStatusEx(&mem_status)) total_phys = mem_status.ullTotalPhys;
+            const unsigned workers = leonida::pipeline_worker_count(
+                present ? text : "", std::thread::hardware_concurrency(),
+                leonida::commit_gates::limited_host_ram(total_phys));
             if (!threads.valid)
                 std::fprintf(stderr, "[rt] d3d12: LEONIDA_PIPELINE_THREADS=%s is not a number; using %u\n", text,
-                             threads.count);
-            if (threads.count)
-                state_.context->set_pipeline_workers(std::make_unique<leonida::PipelineWorkers>(threads.count));
+                             workers);
+            if (workers)
+                state_.context->set_pipeline_workers(std::make_unique<leonida::PipelineWorkers>(workers));
             if (big_compiles() == BigCompiles::budget)
                 state_.context->set_large_compiles(
                     [] { return big_compile_gate().budget(); },
@@ -15999,6 +16156,11 @@ public:
         const D3D12_RESOURCE_DESC& desc = texture->desc();
         auto entry = std::make_shared<TitleTexture>();
         entry->address = address;
+        // Round 3 cluster C (#10): registration time for the upload-ahead
+        // picker. Same clock as refresh_title_textures' `now`.
+        entry->created_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
         entry->cpu = leonida::title_gpu_views::to_cpu(address);
         entry->set_resource(texture);
         entry->attachment_4k = desc.Width == 3840 && desc.Height == 2160 &&
@@ -16084,6 +16246,40 @@ public:
         std::optional<InTitleTextures> inside(std::in_place);
         TitleTextureStats& stats = title_stats_;
         ++stats.passes;
+        // Round 3 cluster C (#10): upload-ahead picker. Candidates are
+        // textures the normal path has never filled (fills == 0, so never
+        // asked), not GPU-written (render targets / depth / UAVs never go
+        // through the fill path -- the fork's "common state" gate, mapped
+        // onto what Pink tracks), with a known layout. LOG-ONLY until the
+        // transfer-queue submit lands (see upload_ahead.h): the picker
+        // records what it would have uploaded ahead, so the Dell run can
+        // measure the pick rate and the cap pressure before any
+        // speculative copy exists. The picker holds title_texture_mutex
+        // here (taken above); the snapshot is built under it.
+        if (leonida::upload_ahead::upload_ahead_enabled()) {
+            const std::uint64_t now_ms = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+            std::vector<leonida::upload_ahead::Candidate> snapshot;
+            for (const auto& [address, t] : state_.title_textures) {
+                if (!t || t->gpu_written || !t->layout_known || t->fills != 0) continue;
+                leonida::upload_ahead::Candidate c;
+                c.address = address;
+                c.created_ms = t->created_ms;
+                c.size_bytes = t->layout.layout.size;
+                c.common_state = true;  // !gpu_written is the common-state gate here (see above)
+                snapshot.push_back(c);
+            }
+            const auto picked = upload_ahead_picker().pick(snapshot, now_ms);
+            if (!picked.empty()) {
+                static std::atomic<std::uint64_t> ahead_logged{0};
+                const std::uint64_t n = ahead_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8 || (n & (n - 1)) == 0)
+                    std::fprintf(stderr,
+                                 "[rt] upload_ahead: would upload %zu textures ahead this pass (log-only; the "
+                                 "transfer-queue submit is not built yet)\\n",
+                                 picked.size());
+            }
+        }
         // VRAM-tiered per-frame staging byte budget (2.2). The flat 32 MiB default starved the world-load
         // stream (a ~38,000-image burst): at 16 ms a pass it drains at most 2 GiB/s. Tiers from the effective
         // VRAM budget (driver heap, clamped by LEONIDA_MAX_VRAM_MB); LEONIDA_TITLE_TEXTURE_FILL_MB, when set,
@@ -16116,6 +16312,23 @@ public:
                     else if (headroom < (4ull << 30)) prefetch_limit = 64ull << 20;
                     if (prefetch_limit) budget = (std::min)(budget, prefetch_limit);
                 }
+            }
+            // (round3 cluster B, #11/#23) Two more caps, both min() -- never
+            // additive with the configured-headroom tiers above. (a) The
+            // growth-aware system commit figure: the fork's motivating case
+            // was 0.9 GiB left to commit while 23 GiB of RAM was free, so
+            // this cap only bites when the system really cannot promise
+            // commit, pagefile growth included. (b) Hysteresis: once
+            // pressured, the 64 MiB cap holds until phys >= 5 GiB AND commit
+            // >= 6 GiB, instead of the instantaneous tier flapping at the
+            // boundary. Neither cap loosens the configured tiers.
+            if (const auto sample = leonida::pagefile::sample_available_commit(); sample.ok) {
+                std::uint64_t pf_limit = 0;
+                if (sample.avail_commit < (1536ull << 20)) pf_limit = 16ull << 20;
+                else if (sample.avail_commit < (4ull << 30)) pf_limit = 64ull << 20;
+                if (pf_limit) budget = (std::min)(budget, pf_limit);
+                if (host_pressure_.update(sample.avail_phys, sample.avail_commit, steady_now_ms()))
+                    budget = (std::min)(budget, 64ull << 20);
             }
 #endif
             return budget;
@@ -16209,6 +16422,50 @@ public:
                 ++stats.deferred;
                 ++deferred_this_pass;
                 return;
+            }
+            // (round3 cluster B, #15/#25) First-upload admission: a texture
+            // that has never had a host texture (t.fills == 0) draws black
+            // while it waits, so it is admitted against the full FG-adjusted
+            // room line, with a bounded allowance over it (128 MiB, never
+            // past 80% of the card budget) -- the fork's #1496 fix, not the
+            // bug: the ceiling is weighed on texture copies held, not on
+            // whole-card use (which double-counted render targets), and over
+            // budget an upload must fit a free range that exists now. The
+            // free-range inputs are 0 here (conservative: over budget, any
+            // reserve needs a new block) until the one-method pool accessor
+            // lands in vulkan_title_image_pool.h -- outside Cluster B's
+            // ownership; see docs/memory_admission.md. A refused first
+            // upload spends nothing and stays stale for a later pass. Only
+            // first uploads are gated: a re-fill replaces bytes already held,
+            // so it grows no VRAM and the room line is not its bound. Mapped
+            // textures (always) bypass this -- the title wrote them and the
+            // GPU has nothing of them yet.
+            if (!t.fills && !always) {
+                const leonida::VramBudget vram = leonida::memory_figures::latest_vram();
+                if (vram.available && vram.local_budget) {
+                    // The line follows the same clamped budget the pressure
+                    // ratio uses (review fix F14): an operator-set
+                    // LEONIDA_MAX_VRAM_MB below the heap moves both, not
+                    // just the tier. On the Dell the clamp is the heap, so
+                    // this changes nothing there.
+                    const uint64_t line = leonida::sotm::texture_room_line(
+                        leonida::sotm::effective_vram_budget(vram, leonida::sotm::budget_config()));
+                    if (vram.local_usage + span > line) {
+                        const uint64_t filled =
+                            leonida::sotm::Accounting::instance().get_bytes(
+                                leonida::sotm::Category::TextureVram);
+                        const auto decision =
+                            leonida::commit_gates::first_upload_decision_with_line(
+                                false, false, leonida::commit_gates::first_upload_allowance_mb(), line,
+                                filled, span, 0, 0, vram.local_budget, vram.local_usage);
+                        if (decision != leonida::commit_gates::FirstUploadDecision::Allow) {
+                            t.stale = true;
+                            ++stats.deferred;
+                            ++deferred_this_pass;
+                            return;
+                        }
+                    }
+                }
             }
             const auto fill_start = clock::now();
             const auto uploaded = fill_title_texture(t, false);
@@ -16362,6 +16619,18 @@ public:
             release.push_back(r.resource);
             return true;
         });
+        // (round3 cluster B, #5) RT-reserve settle: note the render targets
+        // held now (backing bytes of gpu_written title textures) so the
+        // tracker in sotm_budget.h can release the unused part of the 1,888
+        // MiB reserve once they settle. The note is cheap (one registry walk
+        // under a lock this pass already holds) and the release flows into
+        // evaluate_pressure's ratio for every consumer.
+        {
+            std::uint64_t targets_held = 0;
+            for (const auto& [addr, ptr] : state_.title_textures)
+                if (ptr && ptr->gpu_written && ptr->resource) targets_held += ptr->backing_bytes;
+            leonida::sotm::note_rt_targets_held(targets_held);
+        }
         evict_idle_title_textures(steady_now_ms());
         if (title_tiled_.capacity() > (16u << 20)) std::vector<std::uint8_t>().swap(title_tiled_);
         if (title_linear_.capacity() > (16u << 20)) std::vector<std::uint8_t>().swap(title_linear_);
@@ -16441,6 +16710,25 @@ private:
         }();
         return max;
     }
+    // (round3 cluster B, #11/#23) The commit headroom the gates weigh: the
+    // growth-aware system figure on Windows (GlobalMemoryStatusEx available
+    // commit + pagefile growth), else the configured-headroom figure, else
+    // "unbounded" (fail open -- the gates pass and only the queue cap binds).
+    // The two headroom sources are alternatives, never added: see
+    // docs/memory_admission.md.
+    std::uint64_t commit_headroom_for_gates() {
+#ifdef _WIN32
+        if (const auto sample = leonida::pagefile::sample_available_commit(); sample.ok)
+            return sample.avail_commit;
+        const leonida::sotm::BudgetConfig& cfg = leonida::sotm::budget_config();
+        if (cfg.max_host_ram_bytes) {
+            const std::uint64_t priv = leonida::memory_figures::private_bytes(
+                leonida::memory_figures::process_memory());
+            if (priv && priv < cfg.max_host_ram_bytes) return cfg.max_host_ram_bytes - priv;
+        }
+#endif
+        return ~std::uint64_t(0);
+    }
     struct TitleFiller {
         std::mutex mutex;
         std::condition_variable wake;
@@ -16449,6 +16737,7 @@ private:
         bool stop = false, refresh = false;
         std::thread thread;
         std::uint64_t filled = 0, skipped = 0, refused = 0;  // (B2) enqueues refused by the depth cap
+        std::uint64_t gate_refused = 0;  // (round3 cluster B, #11) enqueues refused by the commit gates
         std::vector<std::uint8_t> tiled;      // the worker's own snapshot of a texture's bytes (fill_unlocked)
         std::vector<std::uint64_t> columns;   // its detiling scratch
         ~TitleFiller() {
@@ -16461,6 +16750,12 @@ private:
         }
     };
     std::unique_ptr<TitleFiller> title_filler_;
+    // (round3 cluster B, #11) Commit-reserve admission state: the 500 ms OOM
+    // backoff + 32 ms commit sampling (CommitGates) and the 1 s hysteresis
+    // (HostPressure). Both are pure; the commit figure comes from
+    // commit_headroom_for_gates() below.
+    leonida::commit_gates::CommitGates commit_gates_;
+    leonida::commit_gates::HostPressure host_pressure_;
     std::once_flag title_filler_once_;
     void start_title_filler() {
         std::call_once(title_filler_once_, [this] {
@@ -16505,9 +16800,27 @@ private:
     }
     void queue_title_fill(std::uint64_t address) {
         start_title_filler();
+        // Round 3 cluster C (#10): the normal path asked for this upload,
+        // so the ahead picker must never pick it.
+        if (leonida::upload_ahead::upload_ahead_enabled()) upload_ahead_picker().note_upload_asked(address);
         {
             std::lock_guard lock(title_filler_->mutex);
             if (!title_filler_->queued.insert(address).second) return;
+            // (round3 cluster B, #11) Commit-reserve admission: a texture pass
+            // needs >= 512 MiB commit headroom (256 MiB for bakes), and any
+            // E_OUTOFMEMORY sets a 500 ms refusal window. A refused enqueue
+            // behaves exactly like a B2 queue-cap refusal: the texture stays
+            // stale and a later refresh pass re-enqueues it, so nothing is
+            // lost, only delayed. Loud, throttled, like the B2 line.
+            if (!commit_gates_.admit_texture_pass(commit_headroom_for_gates(), false, steady_now_ms())) {
+                title_filler_->queued.erase(address);
+                if (++title_filler_->gate_refused == 1 ||
+                    (title_filler_->gate_refused & (title_filler_->gate_refused - 1)) == 0)
+                    std::fprintf(stderr, "[rt] d3d12: title texture fill refused by the commit gate "
+                                         "(%llu refused so far); it stays stale for a later pass\n",
+                                 static_cast<unsigned long long>(title_filler_->gate_refused));
+                return;
+            }
             if (title_filler_->queue.size() >= title_fill_queue_max()) {
                 // (B2) Refuse: the texture stays stale and a later refresh pass
                 // re-enqueues it, so nothing is lost. Loud, throttled, so a
@@ -16584,8 +16897,25 @@ private:
                 }
             }
             if (r) {
-                filled = fill_unlocked(address, *r, layout, cpu, fills, first_mip, every_byte, f);
-                r->Release();
+                // (round3 cluster B, #11) Staging-growth gate: growing a fresh
+                // staging block needs 1 GiB commit headroom; reusing the
+                // worker's existing scratch stays open whenever the texture
+                // pass is admitted. A refused fill marks the texture stale so
+                // a later pass retries it -- the same deferred-not-dropped
+                // shape as the queue-cap refusal.
+                if (!commit_gates_.allow_staging_growth(commit_headroom_for_gates(), false,
+                                                        steady_now_ms())) {
+                    {
+                        std::lock_guard lock(state_.title_texture_mutex);
+                        const auto it = state_.title_textures.find(address);
+                        if (it != state_.title_textures.end() && it->second->resource == r)
+                            it->second->stale = true;
+                    }
+                    r->Release();
+                } else {
+                    filled = fill_unlocked(address, *r, layout, cpu, fills, first_mip, every_byte, f);
+                    r->Release();
+                }
             }
             std::size_t left = 0;
             std::uint64_t refused = 0;
@@ -16616,7 +16946,12 @@ private:
         try {
             f.tiled.resize(std::size_t(span));
         } catch (const std::bad_alloc&) {
-            // (2.7) As in fill_title_texture: an out-of-memory fill fails (false, stale) instead of terminating.
+            // (round3 cluster B, #11) An OOM here starts the 500 ms refusal
+            // window for the commit gates: the next half-second of texture
+            // passes and staging growths refuse instead of piling more
+            // allocations onto a failing commit. (2.7) As in fill_title_texture:
+            // an out-of-memory fill fails (false, stale) instead of terminating.
+            commit_gates_.note_oom(steady_now_ms());
             std::fprintf(stderr, "[rt] d3d12: title texture fill (unlocked) out of memory (span %llu), retrying "
                                  "later\n",
                          static_cast<unsigned long long>(span));
@@ -17008,8 +17343,26 @@ private:
         if (now_ms < last_sweep_ms + 200) return;
         last_sweep_ms = now_ms;
         const auto pressure = leonida::sotm::current_pressure(cfg);
-        if (pressure == leonida::sotm::PressureTier::Normal) return;
+        // (round3 cluster B, #24) Host-side idle sweep: host copies of placed
+        // textures whose title memory is no longer mapped are swept after 1 s
+        // below 8 GiB headroom, 5 s below min(RAM/4, 16 GiB). Every candidate
+        // below is already unmapped (the filter excludes mapped textures), so
+        // the host idle replaces the pressure-tier age when it applies -- and
+        // it applies even when VRAM pressure is Normal, which is exactly the
+        // fork's case (host pressure with a quiet card). Mapped/hot textures
+        // keep the card's long rule: they never reach this candidate list.
+        std::optional<std::uint64_t> host_idle_ms;
+#ifdef _WIN32
+        if (leonida::host_idle::host_texture_sweep_enabled()) {
+            if (const auto sample = leonida::pagefile::sample_available_commit(); sample.ok)
+                host_idle_ms = leonida::host_idle::host_texture_idle_ms(
+                    leonida::pagefile::headroom_bytes(sample.avail_phys, sample.avail_commit),
+                    sample.total_phys);
+        }
+#endif
+        if (pressure == leonida::sotm::PressureTier::Normal && !host_idle_ms) return;
         std::uint64_t age_ms = 12000;
+        if (host_idle_ms) age_ms = *host_idle_ms;
         std::uint64_t max_evict = 32ull << 20;
         if (pressure == leonida::sotm::PressureTier::Critical) {
             age_ms = 3000;
@@ -17030,7 +17383,17 @@ private:
         // need no eviction: they are tied to live Resources and removed when the Resource dies (remove_shadow),
         // and the DStorage staging pool holds no memory of its own (bookkeeping only).
         if (pressure >= leonida::sotm::PressureTier::Critical) {
-            constexpr std::uint64_t kStagingIdleMs = 120000;
+            // (round3 cluster B, #24) Staging idle is headroom-scaled, not a
+            // fixed 120 s: 300 s idle when >= 12 GiB is available, 10 s
+            // normally, 5 s below 4 GiB, 2 s below 2 GiB (fork ram_idle_for).
+            // Off Windows the sample is unavailable and the old 120 s holds.
+            std::uint64_t staging_idle_ms = 120000;
+#ifdef _WIN32
+            if (const auto sample = leonida::pagefile::sample_available_commit(); sample.ok)
+                staging_idle_ms = leonida::host_idle::staging_idle_ms(
+                    leonida::pagefile::headroom_bytes(sample.avail_phys, sample.avail_commit), true);
+#endif
+            const std::uint64_t kStagingIdleMs = staging_idle_ms;
             std::uint64_t ring_freed = 0;
             {
                 std::lock_guard upload_lock(state_.title_upload_mutex);
@@ -17045,9 +17408,11 @@ private:
             if (ring_freed || scratch_freed)
                 std::fprintf(stderr,
                              "[rt] d3d12: staging eviction: upload ring %llu bytes, fill scratch %llu bytes "
-                             "(idle 120 s, pressure %d)\n",
+                             "(idle %llu ms, pressure %d)\n",
                              static_cast<unsigned long long>(ring_freed),
-                             static_cast<unsigned long long>(scratch_freed), static_cast<int>(pressure));
+                             static_cast<unsigned long long>(scratch_freed),
+                             static_cast<unsigned long long>(kStagingIdleMs),
+                             static_cast<int>(pressure));
         }
         struct Candidate {
             std::uint64_t last_used;
