@@ -868,6 +868,46 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME dev_overlay COMMAND dev_overlay_test)
 
+  # --- round3 cluster B ---
+  # Memory admission pure logic (runtime/src/commit_gates.h, pagefile_commit.h,
+  # host_idle_sweep.h, sotm_budget.h room line / RT settle): no GPU, no game.
+  add_executable(cluster_b_admission_test test/cluster_b_admission_test.cpp)
+  target_include_directories(cluster_b_admission_test PRIVATE src)
+  add_test(NAME cluster_b_admission COMMAND cluster_b_admission_test)
+  # --- end round3 cluster B ---
+
+  # --- round3 cluster E ---
+  # Diagnostics / harness pure logic: env-switch semantics (env_switch.h),
+  # A/B phase math (ab_harness.h), scripted-input parsing (scripted_input.h),
+  # watchdog-poke parsing (watchdog_poke.h), config precedence (config_dump.h).
+  # No GPU, no game, no Windows headers (Windows-only parts are #ifdef'd out).
+  # env_switch_test takes one case per process: the value is installed before
+  # the first (cached) read, so each case is its own CTest entry.
+  add_executable(env_switch_test test/env_switch_test.cpp)
+  target_include_directories(env_switch_test PRIVATE src)
+  add_test(NAME env_switch_toggled_unset COMMAND env_switch_test toggled UNSET 1)
+  add_test(NAME env_switch_toggled_zero COMMAND env_switch_test toggled 0 0)
+  add_test(NAME env_switch_toggled_one COMMAND env_switch_test toggled 1 1)
+  add_test(NAME env_switch_toggled_off COMMAND env_switch_test toggled off 1)
+  add_test(NAME env_switch_asked_unset COMMAND env_switch_test asked_for UNSET 0)
+  add_test(NAME env_switch_asked_one COMMAND env_switch_test asked_for 1 1)
+  add_test(NAME env_switch_asked_zero COMMAND env_switch_test asked_for 0 0)
+  add_test(NAME env_switch_asked_off COMMAND env_switch_test asked_for off 0)
+  add_test(NAME env_switch_asked_true COMMAND env_switch_test asked_for true 0)
+  add_executable(ab_harness_test test/ab_harness_test.cpp)
+  target_include_directories(ab_harness_test PRIVATE src)
+  add_test(NAME ab_harness COMMAND ab_harness_test)
+  add_executable(scripted_input_test test/scripted_input_test.cpp)
+  target_include_directories(scripted_input_test PRIVATE src)
+  add_test(NAME scripted_input COMMAND scripted_input_test)
+  add_executable(watchdog_poke_test test/watchdog_poke_test.cpp)
+  target_include_directories(watchdog_poke_test PRIVATE src)
+  add_test(NAME watchdog_poke COMMAND watchdog_poke_test)
+  add_executable(config_dump_test test/config_dump_test.cpp)
+  target_include_directories(config_dump_test PRIVATE src)
+  add_test(NAME config_dump COMMAND config_dump_test)
+  # --- end round3 cluster E ---
+
   add_executable(pipeline_cache_file_test test/pipeline_cache_file_test.cpp)
   add_test(NAME pipeline_cache_file COMMAND pipeline_cache_file_test)
   # The pool that compiles a submission's pipelines (runtime/src/pipeline_workers.h): pure stdlib.
@@ -876,6 +916,29 @@ if(BUILD_TESTING)
   target_link_libraries(pipeline_workers_test PRIVATE Threads::Threads)
   add_test(NAME pipeline_workers COMMAND pipeline_workers_test)
   set_tests_properties(pipeline_workers PROPERTIES TIMEOUT 120)
+  # --- round3 cluster D ---
+  # Round-3 pipeline work (docs/pipelines_round3.md, docs/fsr_fg.md): the fork's
+  # worker-count formula / slow list / screens workers / saver, the compile
+  # memory admission gate with its learned cost model, the (empty) runtime
+  # skip-list, the DirectStorage weighted round-robin scheduler, the journal
+  # key audit (translator fingerprint + exe path + GPU, bad-list), and the
+  # FSR 3 frame-generation SDK integration (fake API — no DLLs, no GPU).
+  # All game-free. The workers round-3 test spawns threads, so it links Threads.
+  add_executable(pipeline_workers_round3_test test/pipeline_workers_round3_test.cpp)
+  target_link_libraries(pipeline_workers_round3_test PRIVATE Threads::Threads)
+  add_test(NAME pipeline_workers_round3 COMMAND pipeline_workers_round3_test)
+  set_tests_properties(pipeline_workers_round3 PROPERTIES TIMEOUT 120)
+  add_executable(compile_admission_test test/compile_admission_test.cpp)
+  add_test(NAME compile_admission COMMAND compile_admission_test)
+  add_executable(pipeline_skip_list_test test/pipeline_skip_list_test.cpp)
+  add_test(NAME pipeline_skip_list COMMAND pipeline_skip_list_test)
+  add_executable(dstorage_wrr_test test/dstorage_wrr_test.cpp)
+  add_test(NAME dstorage_wrr COMMAND dstorage_wrr_test)
+  add_executable(pipeline_journal_key_test test/pipeline_journal_key_test.cpp)
+  add_test(NAME pipeline_journal_key COMMAND pipeline_journal_key_test)
+  add_executable(fsr_fg_test test/fsr_fg_test.cpp)
+  add_test(NAME fsr_fg COMMAND fsr_fg_test)
+  # --- end round3 cluster D ---
 
   # D3D-704's session-cache limit and header check: pure stdlib, no Vulkan headers.
   add_executable(pipeline_cache_store_test test/pipeline_cache_store_test.cpp)
@@ -939,6 +1002,26 @@ if(BUILD_TESTING)
   add_executable(dlss_route_test test/dlss_route_test.cpp)
   add_test(NAME dlss_route COMMAND dlss_route_test)
 
+  # --- round3 cluster A ---
+  # DLSS (round 3, cluster A): the NGX identity, the FFX dispatch takeover
+  # offsets and shipping clamp, the constants math, the modes/presets, and
+  # the SR evaluate-path decision gates. Host tests only: no Streamline
+  # DLLs, no SDK headers, no GPU, no game data. dlss_ffx_test includes
+  # src/ffx_api.h (quoted, resolves beside the header) and dlss_sr_test
+  # includes src/dlss_sr.h; both get src on the include path for safety.
+  add_executable(dlss_identity_test test/dlss_identity_test.cpp)
+  add_test(NAME dlss_identity COMMAND dlss_identity_test)
+  add_executable(dlss_ffx_test test/dlss_ffx_test.cpp)
+  target_include_directories(dlss_ffx_test PRIVATE src)
+  add_test(NAME dlss_ffx COMMAND dlss_ffx_test)
+  add_executable(dlss_constants_test test/dlss_constants_test.cpp)
+  add_test(NAME dlss_constants COMMAND dlss_constants_test)
+  add_executable(dlss_modes_test test/dlss_modes_test.cpp)
+  add_test(NAME dlss_modes COMMAND dlss_modes_test)
+  add_executable(dlss_sr_test test/dlss_sr_test.cpp)
+  add_test(NAME dlss_sr COMMAND dlss_sr_test)
+  # --- end round3 cluster A ---
+
   # GPU decompression P0 + P1 (Phase 5): the eligibility predicate, the mask parsing, the
   # attempt/decline/fallback wiring with injected fake kernels, the consecutive-failure latch,
   # the ring reserve accounting, and the swizzle kernel's indexing (the C++ mirror) byte-for-byte
@@ -946,6 +1029,55 @@ if(BUILD_TESTING)
   # functions injected through the registry, and the GLSL syntax is verified by the Dell build.
   add_executable(dstorage_gpu_decode_test test/dstorage_gpu_decode_test.cpp)
   add_test(NAME dstorage_gpu_decode COMMAND dstorage_gpu_decode_test)
+
+  # --- round3 cluster C ---
+  # GPU-side data paths: card-side buffer thresholds + hash/compare mirror,
+  # indirect MODE 1 batching + quiet waits, upload-ahead picker, RO-range
+  # bookkeeping, texback census + WC copy-back measurement. All host-only:
+  # no GPU, no GLSL compiler, no Vulkan device (the .comp syntax and the
+  # GPU dispatches are Dell-verified; see docs/gpu_data_paths.md). The
+  # headers read env flags through the Cluster E shared API
+  # (runtime/src/env_switch.h).
+  add_executable(card_buffers_test test/card_buffers_test.cpp)
+  add_test(NAME card_buffers COMMAND card_buffers_test)
+  add_executable(indirect_clamp_batch_test test/indirect_clamp_batch_test.cpp)
+  add_test(NAME indirect_clamp_batch COMMAND indirect_clamp_batch_test)
+  add_executable(upload_ahead_test test/upload_ahead_test.cpp)
+  add_test(NAME upload_ahead COMMAND upload_ahead_test)
+  add_executable(cluster_c_census_test test/cluster_c_census_test.cpp)
+  add_test(NAME cluster_c_census COMMAND cluster_c_census_test)
+  add_executable(gpu_ro_test test/gpu_ro_test.cpp)
+  add_test(NAME gpu_ro COMMAND gpu_ro_test)
+  # Card hash/compare kernel (runtime/src/card_hash_compare.comp): compile
+  # to SPIR-V with glslangValidator when it exists, same pattern as the
+  # dstorage_decode_spv target below. Opt-in (NOT part of the default
+  # build) and nothing consumes the .spv yet -- the Vulkan dispatch that
+  # creates the pipeline from it is remaining work (see
+  # runtime/src/card_buffers.h).
+  if(NOT Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+    find_program(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+  endif()
+  if(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+    set(_card_spv "${CMAKE_CURRENT_BINARY_DIR}/card_hash_compare.spv")
+    add_custom_command(OUTPUT "${_card_spv}"
+      COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V --target-env vulkan1.2 -Os --spirv-val
+              -o "${_card_spv}" "${CMAKE_CURRENT_SOURCE_DIR}/src/card_hash_compare.comp"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/card_hash_compare.comp" VERBATIM
+      COMMENT "Compiling the card hash/compare kernel")
+    add_custom_target(card_hash_compare_spv DEPENDS "${_card_spv}")
+  else()
+    message(STATUS "glslangValidator not found: the card hash/compare kernel is not compiled")
+  endif()
+  # --- end round3 cluster C ---
+
+  # --- round3 F2 (levels-on-demand design) ---
+  # Pure decision logic (runtime/src/sparse_levels.h): mip-tail grouping,
+  # held_levels, bind-ordering gate, device-capability decision. No GPU,
+  # no Vulkan headers, no game. NOT consulted by any production path yet;
+  # the Vulkan wiring is round 4 (see docs/levels_on_demand_design.md).
+  add_executable(sparse_levels_test test/sparse_levels_test.cpp)
+  add_test(NAME sparse_levels COMMAND sparse_levels_test)
+  # --- end round3 F2 ---
 
   # The compile helper's request files and building markers (shims/d3d12_compile_helper.h): Win32 file calls only.
   if(WIN32)

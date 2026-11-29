@@ -788,6 +788,26 @@ private:
                 if (disk_sample) pending_capture_ = frame.done;
             }
         }
+        // --- round3 cluster E: present failure fallback ---
+        // If a present with a tearing base mode (IMMEDIATE/MAILBOX) fails,
+        // fall back to FIFO permanently for the run: mark the swapchain stale
+        // so the next present recreates it FIFO (see recreate() above). A
+        // failure with a FIFO base mode is not a tearing-mode failure and
+        // does not trip the fallback. OUT_OF_DATE / SUBOPTIMAL /
+        // SURFACE_LOST are handled below and are not failures here.
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR &&
+            result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_SURFACE_LOST_KHR &&
+            !present_fallback_fifo_ &&
+            (present_mode_ == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+             present_mode_ == VK_PRESENT_MODE_MAILBOX_KHR)) {
+            present_fallback_fifo_ = true;
+            std::fprintf(stderr,
+                         "[rt] present: vkQueuePresentKHR failed (%d) with base mode %s: "
+                         "falling back to FIFO permanently for the run\n",
+                         static_cast<int>(result), detail::present_mode_name(present_mode_));
+            stale_ = true;
+        }
+        // --- end round3 cluster E ---
         if (result == VK_ERROR_SURFACE_LOST_KHR) {
             // The surface was lost during the present (display disconnected, a driver reset of the window's
             // plane): vkd3d keeps rendering to nothing, and the next present recreates surface and swapchain.
@@ -1773,6 +1793,12 @@ private:
                 }
         }
 
+        // --- round3 cluster E: present failure fallback ---
+        // A tearing base mode that already failed a present once is never
+        // retried: the swapchain is rebuilt FIFO for the rest of the run.
+        if (present_fallback_fifo_) mode = VK_PRESENT_MODE_FIFO_KHR;
+        // --- end round3 cluster E ---
+
         VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         info.surface = surface_;
         // Guarantee 3 images for true triple-buffering to prevent acquire stalls under FIFO
@@ -1967,6 +1993,13 @@ private:
     bool no_tear_ = false;       // LEONIDA_PRESENT_NO_TEAR=1: never IMMEDIATE, on any path
     VkPresentModeKHR tear_mode_ = VK_PRESENT_MODE_MAX_ENUM_KHR;  // set with the swapchain, see tear_mode()
     VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;   // base mode of the current swapchain, see present_mode()
+    // --- round3 cluster E: present failure fallback ---
+    // Once set, never cleared for the run: a vkQueuePresentKHR failure with
+    // a tearing base mode (IMMEDIATE/MAILBOX) falls back to FIFO permanently
+    // (fork: crates/victory-gpu/src/host.rs:14785-14795). recreate() honours
+    // it below; submit_now() sets it on the first such failure.
+    bool present_fallback_fifo_ = false;
+    // --- end round3 cluster E ---
     // Present ids (VK_KHR_present_id): strictly increasing per swapchain, 0 means no id. present_id_next_ is only
     // touched under present_mutex_ (submit_now, recreate); the rest are atomics for the waiter thread.
     std::uint64_t present_id_next_ = 1;

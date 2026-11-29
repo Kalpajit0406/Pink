@@ -43,7 +43,11 @@
 
 #include <cstring>
 #include "guarded_copy.h"
+#include "ab_harness.h"
+#include "crash_report.h"
+#include "keep_awake.h"
 #include "sotm_accounting.h"
+#include "watchdog_poke.h"
 
 namespace {
 
@@ -715,6 +719,11 @@ int wmain(int argc, wchar_t** argv) {
         leonida::sotm::Accounting::instance().stop_reporter();
         timeEndPeriod(1);
     });
+    // Round 3, cluster E: hold the display+sleep request for the whole run (LEONIDA_KEEP_AWAKE=0 opts out).
+    // Kept alive until ExitProcess at the end of wmain; the destructor's clear never runs on that path.
+    leonida::KeepAwake keep_awake;
+    // Round 3, cluster E: A/B harness (LEONIDA_AB); a no-op returning false when unset or malformed.
+    leonida::ab::install();
     AddVectoredExceptionHandler(1, &on_crash_veh);
 
     // SOTM Component C11: Memory Governor & Preset Auto-Detection
@@ -884,6 +893,11 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, trace_error == EEXIST ? "error: the trace file already exists; --trace only creates a new file\n"
                                                    : "error: cannot create the trace file\n");
         return 2;
+    } else if (trace_file.empty()) {
+        // No --trace: still install the trace exception handler, so the crash
+        // reporter's debug-output tail gets the title's debug lines (review
+        // fix F7). Tracing stays off — only the debug tail records.
+        rt::startup_trace::install_handler_only();
     }
     // The console's Zen 2 instructions this CPU may lack (docs/cpu_features.md): emulated on #UD. Installed after the
     // trace's handler so it runs first, and an emulated instruction is not recorded as an exception.
@@ -899,6 +913,16 @@ int wmain(int argc, wchar_t** argv) {
         rt::Loader loader(game_dir);
         rt::Module& main_module = loader.load(image);  // maps, binds and installs TLS; runs no image code
         g_main_image_base = reinterpret_cast<uintptr_t>(main_module.base);
+        // Round 3, cluster E: crash reporting on top of the emulation handler (installed above), once the
+        // title base/size are known. install_crash_reporter also installs the terminate hook; the later
+        // SetUnhandledExceptionFilter(save_caches_on_fatal_exception) chains to this filter through
+        // previous_fatal_filter, so the report still runs. Log path null: records go to stderr.
+        leonida::crash_report::install_crash_reporter(reinterpret_cast<std::uintptr_t>(main_module.base),
+                                                      main_module.size, nullptr);
+        leonida::crash_report::install_stacks_at_kill();
+        // Round 3, cluster E: diagnostics-only watchdog poke (LEONIDA_POKE); a no-op when unset. The poke
+        // thread runs until ExitProcess; the image is never unmapped before that, so no stop() call is needed.
+        leonida::watchdog_poke::install(reinterpret_cast<std::uintptr_t>(main_module.base), main_module.size);
         // An executable with TLS that did not get index 0: its /GA code would read and write the TLS in slot 0, which
         // is gta6rt's own (or another executable's), so no code of it may run.
         const auto* main_nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(

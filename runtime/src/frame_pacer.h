@@ -40,6 +40,10 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+// --- round3 cluster E: LEONIDA_FRAME_INTERVAL_US needs getenv/strtoul/fprintf ---
+#include <cstdio>
+#include <cstdlib>
+// --- end round3 cluster E ---
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -228,6 +232,34 @@ public:
         if (period_us == 0) return pacer_hr::invalid_arg;
         std::lock_guard guard(mutex_);
         if (suspended_) return pacer_hr::invalid_state;
+        // --- round3 cluster E: frame-interval override ---
+        // VERIFIED: the pacer honoured the title's interval as-is
+        // (period_us_ = period_us below); nothing overrode the title's 30 fps
+        // interval. Fork: crates/victory-gpu/src/frame.rs:81-94
+        // (VICTORY_FRAME_INTERVAL_US overrides the frame clock; outside
+        // 1000-1,000,000 us it is ignored). LEONIDA_FRAME_INTERVAL_US=<us>
+        // replaces the title's period with the same range rule, so a typo
+        // can never stall the pacer. Read once, at the first interval call.
+        static const std::uint32_t override_us = [] {
+            const char* text = std::getenv("LEONIDA_FRAME_INTERVAL_US");
+            if (text == nullptr || *text == '\0') return 0u;
+            char* end = nullptr;
+            const unsigned long value = std::strtoul(text, &end, 10);
+            if (end == text || *end != '\0' || value < 1000 || value > 1000000) return 0u;
+            return static_cast<std::uint32_t>(value);
+        }();
+        if (override_us != 0) {
+            static const bool logged = [&] {
+                std::fprintf(stderr,
+                             "[rt] pacer: LEONIDA_FRAME_INTERVAL_US=%u overrides the title's "
+                             "interval %u us\n",
+                             override_us, period_us);
+                return true;
+            }();
+            (void)logged;
+            period_us = override_us;
+        }
+        // --- end round3 cluster E ---
         period_us_ = period_us;
         latency_ = std::max(latency, 1u);
         epoch_us_ = clock_.now_us();

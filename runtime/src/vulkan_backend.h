@@ -32,6 +32,7 @@
 #include "submit_phases.h"
 #include "pipeline_wait.h"
 #include "title_va_alias.h"
+#include "texture_no_wait.h"
 #include "sotm_accounting.h"
 #include "xdxr_build.h"
 
@@ -1703,7 +1704,8 @@ public:
             // A device wait is a queue operation: it passes the compile gate, so it never waits in the driver behind a
             // long pipeline create (the starved wait that loses the device after 10 s).
             const SubmitMutex::SubmitTurn turn(submit_mutex_);
-            const auto result = wait_submitted_locked(kTitleWriteWaitNs, "vkWaitSemaphores (title texture upload)");
+            const std::uint64_t wait_ns = leonida::texture_no_wait::enabled() ? 0 : kTitleWriteWaitNs;
+            const auto result = wait_submitted_locked(wait_ns, "vkWaitSemaphores (title texture upload)");
             // Not done in time: VK_NOT_READY, so the caller takes its staged path (ordered on the queue) or tries
             // again later, and the skip is not counted as a failed fill.
             if (result == VK_TIMEOUT) return VK_NOT_READY;
@@ -1725,7 +1727,8 @@ public:
         if (!tracker_.pieces(id, range, pieces) || pieces.empty()) return VK_ERROR_UNKNOWN;
         if (image_work_pending_) {
             const SubmitMutex::SubmitTurn turn(submit_mutex_);  // a queue operation: the compile gate (as above)
-            const auto r = wait_submitted_locked(kTitleWriteWaitNs, "vkWaitSemaphores (title staging)");
+            const std::uint64_t wait_ns = leonida::texture_no_wait::enabled() ? 0 : kTitleWriteWaitNs;
+            const auto r = wait_submitted_locked(wait_ns, "vkWaitSemaphores (title staging)");
             if (r != VK_SUCCESS) return r;
             image_work_pending_ = false;
         }

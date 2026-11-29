@@ -57,6 +57,8 @@
 #include "keyboard_pad_connection.h"
 #include "shims.h"
 
+#include "../src/scripted_input.h"
+
 using namespace gi;
 
 namespace {
@@ -1898,6 +1900,24 @@ void update_keyboard_pad() {
         g_keyboard.have_cursor = false;
     }
     clip_cursor(active && g_raw_ready && g_cursor_pos.load() == system_cursor_pos && foreground_is_ours());
+    // LEONIDA_KEYS / LEONIDA_KEYS_FILE (round 3, cluster E): scripted virtual keys, merged with the live
+    // keys each poll; the file form is polled every 50 ms by ScriptedKeys' own watcher thread. Runs whether
+    // or not the window has focus, like LEONIDA_INPUT_SCRIPT below. Only keys the keyboard pad maps reach
+    // the title (kKeyBindings, plus WASD on the left stick); other VK codes have no pad mapping and are
+    // ignored. LEONIDA_KEYS_FROM=world stays silent: note_world_first_frame() has no caller yet, because no
+    // world's-first-frame signal exists in the tree (see the integration report).
+    static leonida::scripted_input::ScriptedKeys scripted_keys;
+    for (const std::uint8_t vk : scripted_keys.keys_down()) {
+        for (const auto& b : kKeyBindings) {
+            if (b.virtual_key == vk) down[b.sdl_button] = true;
+        }
+        if (vk == 'W' || vk == 'A' || vk == 'S' || vk == 'D') {
+            lx += (vk == 'D') - (vk == 'A');
+            ly += (vk == 'S') - (vk == 'W');
+        }
+    }
+    lx = std::clamp(lx, -1, 1);
+    ly = std::clamp(ly, -1, 1);
     for (const auto& b : kKeyBindings) SDL_SetJoystickVirtualButton(g_keyboard.js, b.sdl_button, down[b.sdl_button]);
     // LEONIDA_INPUT_SCRIPT="a@70,a@85,start@120" (with LEONIDA_KEYBOARD_PAD=always): timed presses on the keyboard
     // pad, in seconds since the pad's first update, each held 300 ms. For unattended boots: the title's first prompt

@@ -384,7 +384,7 @@ ones marked *diagnostic* only add log lines or exist to compare a run with and w
 | `LEONIDA_FSR_FG` | on | Master switch for FSR frame generation (Phase 5). `0` disables the `ffxDispatch` hook entirely (the title's FSR4 upscaling runs unhooked, zero behaviour change); anything else, including unset, installs the hook on a static import of `ffxDispatch` from either FSR DLL, so the upscale dispatch descriptor is captured before it is forwarded (see `runtime/src/ffx_frame_capture.h`). The hook alone does not generate frames: the interpolation needs the compiled shaders (`cmake --build . --target ffx_shaders_spv`, needs DXC) and the backend port (see `runtime/src/ffx_framegen.h`); until then the capture only counts dispatches, shown in the title bar as `FG 0 gen, 0 skip, N up`. |
 | `LEONIDA_DLSS` | off | Ask for DLSS super-resolution instead of the title's FSR4 (Phase 5, scaffolding only — see `runtime/src/dlss_route.h`). **There is NO production caller yet, so `=1` currently does nothing at all** — the wiring into `FfxFrameCapture::dispatch` is remaining work (report §11.3). When wired, the route only becomes DLSS when the Streamline DLLs load AND an NGX identity is present AND the adapter supports DLSS; any failure falls back to FSR4 with a loud log, never to a broken frame. |
 | `LEONIDA_DLSS_APPLICATION_ID` | none | The NGX application ID for DLSS (a uint32 issued by NVIDIA). `0` or unset means "no identity": NGX disables DLSS in Streamline 2.x, so the route stays FSR4. Never use another application's ID. The alternative identity is `LEONIDA_DLSS_PROJECT_ID` (a GUID plus engine type and version); either one is enough, neither is invented here. |
-| `LEONIDA_DLSS_PROJECT_ID` | none | The NGX project ID for DLSS (a GUID string, e.g. `a0f57b54-1daf-4934-90ae-c4035c19df04`), the alternative to an application ID. Unset means "no identity" unless `LEONIDA_DLSS_APPLICATION_ID` is set. Whether a self-made GUID works for a custom engine is unproven — see `runtime/src/dlss_route.h`. |
+| `LEONIDA_DLSS_PROJECT_ID` | none | The NGX project ID for DLSS (a GUID string, e.g. `a0f57b54-1daf-4934-90ae-c4035c19df04`), the alternative to an application ID. Unset means "no identity" unless `LEONIDA_DLSS_APPLICATION_ID` is set. A self-made GUID with engine CUSTOM is the documented path for a developer without an NVIDIA ID (see `runtime/src/dlss_identity.h`); the cost is that per-title OTA / future-hardware support may not work without a game-specific application ID. |
 | `LEONIDA_DSTORAGE_GPU_DECODE` | off | Enable the GPU decode route for DirectStorage (Phase 5, P0 plumbing + P1 swizzle kernel). `1` attempts it; anything else, including unset, keeps the CPU decode. Even when enabled, a request only runs on the GPU when it is eligible, its stages are allowed by `LEONIDA_DSTORAGE_GPU_DECODE_MASK`, and their kernels are registered — in P0 no kernel is registered, so every attempt declines to the CPU and the route is a no-op. Any kernel failure falls back to the CPU decode from the still-held compressed input; 8 consecutive failures latch the GPU route off for the process. |
 | `LEONIDA_DSTORAGE_GPU_DECODE_MASK` | `0` | Per-stage allowlist for the GPU decode route, as a number (`0b001`, `0x1`, or `1` all work). Bit 0 = swizzle, bit 1 = BCPack, bit 2 = zlib. Default 0 routes zero chunks. A stage is GPU-routed only when its bit is set AND its kernel is registered; a required stage without a kernel declines the whole attempt to the CPU (no partial GPU run). |
 | `LEONIDA_DSTORAGE_GPU_DECODE_MIN_BYTES` | `65536` | Minimum decoded size for the GPU decode route. Below this the GPU launch costs more than the CPU decode. A starting guess from the corpus (median request is a few KiB); the Dell `LEONIDA_DSTORAGE_TRACE=1` run decides the real number. |
@@ -484,6 +484,34 @@ ones marked *diagnostic* only add log lines or exist to compare a run with and w
 The two serializer functions and `D3D12XboxCreateDevice` are the only `d3d12_xs` imports used by the
 shipped DLLs (measured; see `docs/design.md` and `docs/d3d12_vulkan.md`). The game executable's own
 imports are unknown until it is available.
+
+### Round-3 switches (VIctory-NVIDIA takeaways)
+
+Added in round 3. Booleans go through the shared API (`src/env_switch.h`:
+`toggled` = on unless exactly `"0"`, `asked_for` = on only when exactly `"1"`,
+cached, read once) unless the row says otherwise. Defaults are what
+`scripts/windows-boot/boot.ps1` sets unless the row says otherwise.
+
+| variable | default | what it changes |
+|---|---|---|
+| `LEONIDA_AB` | unset | A/B harness spec `<seconds>,<switch>,...` (seconds > 1.0, 1–8 switches): flips the named switches between phases so one run compares A against B (`src/ab_harness.h`). Unset = no harness. |
+| `LEONIDA_AMBIENT` | `0` (off) | Ambient-light estimate share: a number (`1` = all of it) or `constant:<level>`; `0` or unparseable = off. The compute pass is behind this flag and OFF by default (`src/ambient.h`). |
+| `LEONIDA_AMBIENT_CHROMA_SCRUB` | unset (off) | `1` = remove chromatic probe garbage from the ambient estimate (asked_for). |
+| `LEONIDA_CARD_BUFFERS_MB` | unset | Card-buffers max-size override, in MiB (the `_MIN_MB` / `_MB` pair in `src/card_buffers.h`); unset = computed default (941 MiB max on Pink's 5,233 MiB budget). |
+| `LEONIDA_CRASH_DUMP_RANGES` | unset | *Diagnostic.* Comma-separated `<rva>:<bytes>` hex pairs, resolved against the title image base; the ranges are appended to the crash record as hex (at most 64 MiB each) (`src/crash_report.h`). |
+| `LEONIDA_EARLY_DEPTH` | unset (off) | `1` = enable the early-depth translator path (asked_for — it changes translation, so never on by accident). Contributes to the shader-cache key when on (`src/early_depth.h`). |
+| `LEONIDA_FAULT_BOOK` | unset | Fault-book output file (the known-crash book, `src/fault_book.h`). Unset = no book. |
+| `LEONIDA_FAULT_BOOK_AT` | `150,210,270` | Seconds after start at which the fault book snapshots, comma-separated (`src/fault_book.h`). |
+| `LEONIDA_FRAME_INTERVAL_US` | unset | Frame-interval override, in microseconds (1000–1,000,000): replaces the title's frame period (the title's 30 fps interval). Outside the range or unset = the title's interval (`src/frame_pacer.h`). |
+| `LEONIDA_KEEP_AWAKE` | on | Keeps the display and system awake during the run (`SetThreadExecutionState`). `0` opts out (`src/keep_awake.h`). |
+| `LEONIDA_KEYS` | unset | Scripted keys: comma-separated `<seconds>:<key>` (held 200 ms) or `<from>-<to>:<key>` entries; the clock starts at process start unless `LEONIDA_KEYS_FROM=world` (`src/scripted_input.h`). |
+| `LEONIDA_KEYS_FILE` | unset | Text file an external driver appends key lines to while the title runs; a watcher thread reads what was appended every 50 ms, and lines already in the file before the run are skipped (`src/scripted_input.h`). |
+| `LEONIDA_KEYS_FROM` | unset | `world` = anchor the script clock to the world's first frame; anything else = clock starts at process start. Note: the world anchor is recognised but unwired (no caller yet), so `world` leaves scripted keys silent — the run logs a loud warning (`src/scripted_input.h`). |
+| `LEONIDA_MOVIE_GATE` | on | Pause frame generation while a movie/cutscene plays. `0` disables the gate. The movie-state source is not wired yet, so the gate currently reads "not playing" (`src/fg_movie_gate.h`). |
+| `LEONIDA_TEXTURE_NO_WAIT` | unset (off) | `1` = skip the quiescence wait when filling title textures (asked_for — trades a possibly stale fill for no stall) (`src/texture_no_wait.h`). |
+| `LEONIDA_UPLOAD_AHEAD_BATCH_MB` | `16` | Upload-ahead picker: MiB per submission batch (`src/upload_ahead.h`). |
+| `LEONIDA_UPLOAD_AHEAD_BATCH_N` | `64` | Upload-ahead picker: textures per submission batch (`src/upload_ahead.h`). |
+| `LEONIDA_UPLOAD_AHEAD_MOST_MB` | `96` | Upload-ahead picker: MiB in flight at most (`src/upload_ahead.h`). |
 
 ## Tests
 

@@ -44,6 +44,7 @@
 #include "xmem.h"
 #include "../src/fault_worker.h"
 #include "../src/dstorage_restream.h"  // on-fault restream (item 5)
+#include "../src/card_buffers.h"       // round 3 cluster C (#6): GPU-RO range registry
 #include "placed_image_map_note.h"
 #include "../src/dstorage_trace.h"
 #include "../src/gpu_label_memory.h"
@@ -333,6 +334,46 @@ DWORD host_protect(DWORD p) {
     const DWORD cpu = p & ~kPageGraphicsMask;
     return cpu ? cpu : PAGE_NOACCESS;
 }
+
+// Round 3 cluster C (#6): the GPU-read-only range registry. The
+// PAGE_GRAPHICS_* bits are dropped for the host protection (host_protect
+// above) but their meaning is recorded here, at allocation, so the D3D12
+// layer can run the CHECK census (LEONIDA_GPU_RO_CHECK) and, one day,
+// the clip. The fork records the same bits at XMemVirtualAlloc
+// (crates/victory-hle/src/modules/xmem.rs:77-130). CLIPPING STAYS OFF:
+// this registry only records and answers queries; nothing subtracts RO
+// ranges from write declarations until the Dell census justifies it.
+// Guarded by its own mutex: TitleVirtualAlloc runs on title threads,
+// title_free_impl on the freeing thread, and the D3D12 layer queries
+// from the submission path.
+namespace leonida::gpu_ro {
+namespace {
+std::mutex g_ro_mutex;
+ranges::IntervalSet g_ro_ranges;
+}  // namespace
+
+void record_range(std::uint64_t base, std::uint64_t size, std::uint32_t protect) {
+    if (!base || !size) return;
+    const std::lock_guard lock(g_ro_mutex);
+    switch (classify_gpu_protection(protect)) {
+        case Protection::kReadOnly: g_ro_ranges.insert(base, base + size); break;
+        case Protection::kClear: g_ro_ranges.remove(base, base + size); break;
+        case Protection::kKeep: break;
+    }
+}
+
+void remove_range(std::uint64_t base, std::uint64_t size) {
+    if (!base || !size) return;
+    const std::lock_guard lock(g_ro_mutex);
+    g_ro_ranges.remove(base, base + size);
+}
+
+std::uint64_t overlap_bytes(std::uint64_t base, std::uint64_t size) {
+    if (!base || !size) return 0;
+    const std::lock_guard lock(g_ro_mutex);
+    return g_ro_ranges.overlap_bytes(base, base + size);
+}
+}  // namespace leonida::gpu_ro
 
 // Physical pages and the windows they are mapped into. One mutex covers both tables and every map and unmap.
 //
@@ -808,6 +849,11 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
         }
         leonida::title_memory_map::changed(result, size);
         leonida::title_va_aliases().add_title_memory(reinterpret_cast<uintptr_t>(result), size);
+        // Round 3 cluster C (#6): record the GPU protection of this
+        // allocation (the PAGE_GRAPHICS_* bits host_protect dropped). A
+        // re-commit with plain PAGE_READWRITE clears the record (see
+        // classify_gpu_protection); a NOACCESS placeholder keeps it.
+        leonida::gpu_ro::record_range(reinterpret_cast<uintptr_t>(result), size, protect);
         note_unwatched_change(address, size, allocation_type, false);
         if (allocation_type & MEM_RESERVE) {
             const auto from = reinterpret_cast<uintptr_t>(result);
@@ -2344,6 +2390,9 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
         }
         leonida::title_memory_map::changed(result, size);
         leonida::title_va_aliases().add_title_memory(reinterpret_cast<uintptr_t>(result), size);
+        // Round 3 cluster C (#6): same RO record as XMemVirtualAlloc
+        // above (the kernel32-style path; idempotent with it).
+        leonida::gpu_ro::record_range(reinterpret_cast<uintptr_t>(result), size, protect);
         note_unwatched_change(address, size, type, false);
         if (type & MEM_RESERVE) {
             const auto from = reinterpret_cast<uintptr_t>(result);
@@ -2486,6 +2535,10 @@ BOOL title_free_impl(LPVOID address, SIZE_T size, DWORD free_type) {
     }
     if (result && releases && release_end > start)
         leonida::sotm::page_table().invalidate_range(start, release_end - start);
+    // Round 3 cluster C (#6): a released range is no longer title memory,
+    // so its RO record goes with it (a later allocation at the same address
+    // records its own protection at TitleVirtualAlloc).
+    if (result && releases && release_end > start) leonida::gpu_ro::remove_range(start, release_end - start);
     return result;
 }
 

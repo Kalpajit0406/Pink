@@ -375,6 +375,41 @@ def match_version(game: str):
     return next((v for v in versions() if not probe_mismatches(game, v)), None)
 
 
+# --- round3 cluster E: RPF-magic pre-start check ---
+RPF_MAGIC = b"9FPR"  # every .rpf archive starts with these four bytes (fork: docs/crash-addresses.md
+# +0x29defb1 — a paused/resumed download leaves zero-filled blocks; the fork's pre-start check #1217
+# refuses them before the title's package mounts stop at +0x2237178/+0x2237320). A file that does
+# not start with 9FPR is not a usable archive, whatever its name and size say.
+def rpf_magic_mismatches(game: str) -> list[str]:
+    """Files in `game` ending in .rpf whose first four bytes are not 9FPR, one message each.
+    Only the first four bytes are read; names and sizes are not consulted here."""
+    mismatches = []
+    try:
+        names = sorted(os.listdir(game))
+    except OSError as error:
+        return [f"Cannot list {game} ({error.strerror})."]
+    for name in names:
+        if not name.lower().endswith(".rpf"):
+            continue
+        path = os.path.join(game, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                head = f.read(4)
+        except OSError as error:
+            mismatches.append(f"Cannot read {name} ({error.strerror}).")
+            continue
+        if head != RPF_MAGIC:
+            got = head.hex() if head else "(empty file)"
+            mismatches.append(
+                f"{name} does not start with the RPF magic 9FPR (starts with {got}): "
+                f"a paused/resumed download leaves zero-filled blocks — copy the archive again "
+                f"from the same package as the executable.")
+    return mismatches
+# --- end round3 cluster E ---
+
+
 def manifest_presence(game: str, version: dict) -> tuple[int, list[str], list[str], list[str]]:
     """How much of a version's manifest the folder holds, from names and sizes only: (files present with the
     manifest's size, the names that are missing or not a regular file, the names with another size, and
@@ -437,6 +472,14 @@ def load_version(game: str) -> dict:
     for version in versions():
         mismatches = probe_mismatches(game, version)
         if not mismatches:
+            # --- round3 cluster E: the version matched, so the folder is the
+            # package's; the RPF-magic check runs here, before any carving or
+            # translating reads the archives. ---
+            magic = rpf_magic_mismatches(game)
+            if magic:
+                fail("The archives in this folder fail the RPF-magic pre-start check:\n    " +
+                     "\n    ".join(magic))
+            # --- end round3 cluster E ---
             return version
         candidates.append(version)
         reports.append(f"  {version['title']} {version['version']}\n    " + "\n    ".join(mismatches))
