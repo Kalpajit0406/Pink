@@ -885,6 +885,68 @@ if(BUILD_TESTING)
   add_executable(pipeline_cache_journal_test test/pipeline_cache_journal_test.cpp)
   add_test(NAME pipeline_cache_journal COMMAND pipeline_cache_journal_test)
 
+  # The offline pipeline manifest v2 (item 3): a fully-filled graphics record round-trips through
+  # JSON, v1 lines are refused, and the file reader counts the skipped lines. No GPU, no title.
+  add_executable(pipeline_manifest_record_test test/pipeline_manifest_record_test.cpp)
+  add_test(NAME pipeline_manifest_record COMMAND pipeline_manifest_record_test)
+
+  # The on-fault restream pure decode (item 5): zlib stored/fixed-Huffman round-trips from Python
+  # -generated streams, the swizzle stripe permutation, BCPack failure, the zlib->BCPack chain, and
+  # the size caps. No GPU, no file, no title. The Windows half is verified by reading only.
+  # bcpack.cpp needs the generated runtime tables (bcpack_stream.h includes "bcpack_tables.inc"):
+  # on Windows the gta6rt_bcpack library provides them; on Linux this test generates them itself.
+  if(TARGET gta6rt_bcpack)
+    add_executable(dstorage_restream_test test/dstorage_restream_test.cpp)
+    target_link_libraries(dstorage_restream_test PRIVATE gta6rt_bcpack)
+  else()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(restream_bcpack_tables "${CMAKE_CURRENT_BINARY_DIR}/bcpack_tables.inc")
+    add_custom_command(OUTPUT "${restream_bcpack_tables}"
+      COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_bcpack_runtime_tables.py" "${restream_bcpack_tables}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_bcpack_runtime_tables.py" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/bcpack.py"
+              "${CMAKE_CURRENT_SOURCE_DIR}/../tools/bcpack_tables.py" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/bcpack_tables_bptc.py"
+      VERBATIM)
+    add_executable(dstorage_restream_test test/dstorage_restream_test.cpp src/bcpack.cpp "${restream_bcpack_tables}")
+    target_include_directories(dstorage_restream_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  endif()
+  add_test(NAME dstorage_restream COMMAND dstorage_restream_test)
+
+  # The console timer (item 8): on Linux the header is a no-op stub, so the test checks the
+  # fallback contract (disabled, wait_for sleeps ~the requested time, returns false). The Windows
+  # high-resolution timer is verified on the Dell run from the oversleep counters.
+  add_executable(console_timer_test test/console_timer_test.cpp)
+  add_test(NAME console_timer COMMAND console_timer_test)
+
+  # The ffxDispatch capture (Phase 5, FSR frame generation): the wrapper captures an upscale
+  # dispatch descriptor and forwards it to the real ffxDispatch. No DLL, no device: the "real"
+  # dispatch is a fake. The loader's export-table patch (pe_loader.cpp) is Windows-only and is
+  # verified on the Dell run from the capture log lines.
+  add_executable(ffx_frame_capture_test test/ffx_frame_capture_test.cpp)
+  add_test(NAME ffx_frame_capture COMMAND ffx_frame_capture_test)
+
+  # The frame-generation stage (Phase 5): the gate order (history -> reset -> pressure ->
+  # shaders) and the counters, driven by a fake capture. The interpolation itself is not
+  # implemented (see the "remaining work" section in runtime/src/ffx_framegen.h), so this
+  # test asserts gating decisions, never a generated frame.
+  add_executable(ffx_framegen_test test/ffx_framegen_test.cpp)
+  add_test(NAME ffx_framegen COMMAND ffx_framegen_test)
+
+  # The DLSS routing scaffolding (Phase 5): the routing decision, the NGX-identity handling,
+  # and the loader's failure path. No Streamline DLLs, no SDK headers, no GPU: the loader is
+  # exercised only for its failure contract, and the routing decision takes its inputs as
+  # parameters. The actual slEvaluateFeature call is remaining work (see the "remaining work"
+  # section in runtime/src/dlss_route.h).
+  add_executable(dlss_route_test test/dlss_route_test.cpp)
+  add_test(NAME dlss_route COMMAND dlss_route_test)
+
+  # GPU decompression P0 + P1 (Phase 5): the eligibility predicate, the mask parsing, the
+  # attempt/decline/fallback wiring with injected fake kernels, the consecutive-failure latch,
+  # the ring reserve accounting, and the swizzle kernel's indexing (the C++ mirror) byte-for-byte
+  # against unshuffle(). No GPU, no GLSL compiler, no Vulkan device: the kernels are CPU
+  # functions injected through the registry, and the GLSL syntax is verified by the Dell build.
+  add_executable(dstorage_gpu_decode_test test/dstorage_gpu_decode_test.cpp)
+  add_test(NAME dstorage_gpu_decode COMMAND dstorage_gpu_decode_test)
+
   # The compile helper's request files and building markers (shims/d3d12_compile_helper.h): Win32 file calls only.
   if(WIN32)
     add_executable(compile_helper_test test/compile_helper_test.cpp)
@@ -2270,6 +2332,94 @@ if(TARGET Vulkan::Headers)
   if(BUILD_TESTING)
     add_test(NAME vk_null_descriptor COMMAND vk_null_descriptor_test)
     set_tests_properties(vk_null_descriptor PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  # FSR frame generation (Phase 5): compile the vendored FSR3 HLSL passes to SPIR-V with DXC, when
+  # DXC exists. The target is opt-in (NOT part of the default build) and nothing consumes the .spv
+  # files yet — the backend that creates the pipelines from them is the remaining frame-generation
+  # work (see runtime/src/ffx_framegen.h). Without DXC the configure prints a clear status line and
+  # the build is exactly as before; this Linux VM has no DXC, so the target is empty here.
+  # The 18 compute passes use entry point CS and shader model cs_6_0 (the sources use SM 6.0 quad
+  # intrinsics and no SM 6.6+ feature; DXC fails loudly if a shader needs a higher model). The two
+  # swapchain helpers are vertex/pixel shaders (mainVS/mainPS, vs_6_0/ps_6_0). The .hlsl files include
+  # frameinterpolation/... and opticalflow/... relative to include/gpu (the -I below), and the GPU
+  # headers include ../../../../../api/internal/gpu/ffx_core.h relative to their own location, which
+  # lands on runtime/shaders/ffx/api/internal/gpu/ffx_core.h because the SDK-relative layout is
+  # preserved — see runtime/shaders/ffx/README.md.
+  find_program(LEONIDA_DXC_EXECUTABLE dxc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+  if(LEONIDA_DXC_EXECUTABLE)
+    set(_ffx_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/ffx_spv")
+    set(_ffx_gpu_inc "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ffx/framegeneration/fsr3/include/gpu")
+    set(_ffx_shaders_dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ffx/framegeneration/fsr3/internal/shaders")
+    set(_ffx_compute_passes
+      ffx_frameinterpolation_setup_pass
+      ffx_frameinterpolation_reconstruct_previous_depth_pass
+      ffx_frameinterpolation_game_motion_vector_field_pass
+      ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid_pass
+      ffx_frameinterpolation_optical_flow_vector_field_pass
+      ffx_frameinterpolation_disocclusion_mask_pass
+      ffx_frameinterpolation_reconstruct_and_dilate_pass
+      ffx_frameinterpolation_compute_inpainting_pyramid_pass
+      ffx_frameinterpolation_inpainting_pass
+      ffx_frameinterpolation_pass
+      ffx_frameinterpolation_debug_view_pass
+      ffx_opticalflow_prepare_luma_pass
+      ffx_opticalflow_compute_luminance_pyramid_pass
+      ffx_opticalflow_generate_scd_histogram_pass
+      ffx_opticalflow_compute_scd_divergence_pass
+      ffx_opticalflow_compute_optical_flow_advanced_pass_v5
+      ffx_opticalflow_scale_optical_flow_advanced_pass_v5
+      ffx_opticalflow_filter_optical_flow_pass_v5)
+    set(_ffx_spv_outputs)
+    foreach(_pass IN LISTS _ffx_compute_passes)
+      set(_spv "${_ffx_spv_dir}/${_pass}.spv")
+      add_custom_command(OUTPUT "${_spv}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_ffx_spv_dir}"
+        COMMAND "${LEONIDA_DXC_EXECUTABLE}" -spirv -T cs_6_0 -E CS
+                -D FFX_HLSL -D FFX_GPU -I "${_ffx_gpu_inc}"
+                -Fo "${_spv}" "${_ffx_shaders_dir}/${_pass}.hlsl"
+        DEPENDS "${_ffx_shaders_dir}/${_pass}.hlsl" VERBATIM
+        COMMENT "Compiling FSR frame-generation shader ${_pass}")
+      list(APPEND _ffx_spv_outputs "${_spv}")
+    endforeach()
+    foreach(_helper FrameInterpolationSwapchainUiComposition FrameInterpolationSwapchainDebugPacing)
+      foreach(_stage VS PS)
+        string(TOLOWER "${_stage}" _stage_lower)
+        set(_spv "${_ffx_spv_dir}/${_helper}.${_stage_lower}.spv")
+        add_custom_command(OUTPUT "${_spv}"
+          COMMAND ${CMAKE_COMMAND} -E make_directory "${_ffx_spv_dir}"
+          COMMAND "${LEONIDA_DXC_EXECUTABLE}" -spirv -T ${_stage_lower}_6_0 -E main${_stage}
+                  -D FFX_HLSL -D FFX_GPU -I "${_ffx_gpu_inc}"
+                  -Fo "${_spv}" "${_ffx_shaders_dir}/${_helper}.hlsl"
+          DEPENDS "${_ffx_shaders_dir}/${_helper}.hlsl" VERBATIM
+          COMMENT "Compiling FSR swapchain helper ${_helper} (${_stage})")
+        list(APPEND _ffx_spv_outputs "${_spv}")
+      endforeach()
+    endforeach()
+    add_custom_target(ffx_shaders_spv DEPENDS ${_ffx_spv_outputs})
+  else()
+    message(STATUS "dxc not found: FSR frame-generation shaders are not compiled (see runtime/shaders/ffx/README.md)")
+  endif()
+  # GPU decompression P1 (Phase 5): compile the swizzle kernel to SPIR-V with glslangValidator,
+  # when it exists. The target is opt-in (NOT part of the default build) and nothing consumes
+  # the .spv yet — the Vulkan dispatch that creates the pipeline from it is the remaining P1
+  # work (see runtime/src/dstorage_gpu_decode.h). Without glslangValidator the configure prints
+  # a clear status line and the build is exactly as before; this Linux VM has none, so the
+  # target is empty here. The kernel's indexing is verified on the host by the C++ mirror
+  # (runtime/src/dstorage_swizzle_mirror.h, tested in dstorage_gpu_decode_test); only the GLSL
+  # syntax and the dispatch are Dell-verified.
+  if(NOT Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+    find_program(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+  endif()
+  if(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+    set(_ds_spv "${CMAKE_CURRENT_BINARY_DIR}/dstorage_swizzle.spv")
+    add_custom_command(OUTPUT "${_ds_spv}"
+      COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V --target-env vulkan1.0
+              -o "${_ds_spv}" "${CMAKE_CURRENT_SOURCE_DIR}/src/dstorage_swizzle.comp"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/dstorage_swizzle.comp" VERBATIM
+      COMMENT "Compiling the DirectStorage swizzle kernel")
+    add_custom_target(dstorage_decode_spv DEPENDS "${_ds_spv}")
+  else()
+    message(STATUS "glslangValidator not found: the DirectStorage swizzle kernel is not compiled")
   endif()
   # CPU-only: the bindless set's array sizes from synthetic device limits.
   add_executable(bindless_sizing_test test/bindless_sizing_test.cpp)
@@ -4502,6 +4652,14 @@ if(TARGET Vulkan::Headers)
     add_test(NAME replay_pipeline_compiles COMMAND replay_pipeline_compiles_test)
     add_test(NAME replay_pipeline_compiles_strict COMMAND replay_pipeline_compiles_test)
     set_tests_properties(replay_pipeline_compiles_strict PROPERTIES ENVIRONMENT "LEONIDA_STRICT_REPLAY=1")
+    # Per-batch frame pipeline wait budget (LEONIDA_PIPELINE_FRAME_BUDGET_*_MS, item 1): jobs past the
+    # budget are dropped, not failed. Sets its own 1 ms budgets in main(); no ctest env needed.
+    add_executable(replay_pipeline_frame_budget_test test/replay_pipeline_frame_budget_test.cpp)
+    target_link_libraries(replay_pipeline_frame_budget_test PRIVATE Vulkan::Headers Threads::Threads)
+    if(WIN32)
+      target_compile_definitions(replay_pipeline_frame_budget_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    add_test(NAME replay_pipeline_frame_budget COMMAND replay_pipeline_frame_budget_test)
     # Compiling unbuilt pipelines releases resource_mutex_ and tracker_mutex_ while keeping pipeline_mutex_ (no GPU).
     add_executable(replay_pipeline_compile_unlock_test test/replay_pipeline_compile_unlock_test.cpp)
     target_link_libraries(replay_pipeline_compile_unlock_test PRIVATE Vulkan::Headers Threads::Threads)
@@ -4683,6 +4841,9 @@ if(TARGET Vulkan::Headers)
       endif()
     endif()
     add_test(NAME vk_xdxr_postbuild_readback COMMAND vk_xdxr_postbuild_readback_test)
+    # The test returns 77 when no Vulkan device with bufferDeviceAddress is present (a headless
+    # host): without this ctest reports that correct skip as a failure.
+    set_tests_properties(vk_xdxr_postbuild_readback PROPERTIES SKIP_RETURN_CODE 77)
 
     # Title-placed buffer VAs (device slot 133) and the console VA shaders reach them by (src/title_va_alias.h).
     add_executable(title_va_alias_test test/title_va_alias_test.cpp)

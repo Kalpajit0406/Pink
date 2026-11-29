@@ -21,6 +21,7 @@
 #include "base_reservation.h"
 #include "clzero_patch.h"
 #include "cpu_emulation.h"
+#include "ffx_frame_capture.h"
 #include "patch_table_loader.h"
 
 namespace rt {
@@ -1553,6 +1554,54 @@ static void say_patch_mismatch(uint32_t rva, const char* what) {
                  "[rt] loader: PATCH NOT APPLIED at +0x%X (%s): expected bytes do not match; "
                  "the title build has moved past this patch\n",
                  rva, what);
+}
+
+// The ffxDispatch hook (Phase 5, FSR frame generation). When a module statically imports
+// ffxDispatch from either FSR DLL (the upscaler itself, or the loader that forwards to it),
+// the import resolves to the wrapper instead, which captures the upscale dispatch descriptor
+// (the only place the named frame-generation inputs exist) and forwards to the real export.
+// Dynamic lookup is NOT covered: a GetProcAddress("ffxDispatch") at runtime returns the real
+// export, because the loader does not shim kernel32's GetProcAddress. The Dell run's capture
+// counters (dispatches==0 with the hook installed) would show that, and a GetProcAddress shim
+// is the fallback then.
+// First distinct real address wins: the title imports the loader's ffxDispatch while the
+// loader imports the upscaler's, and the loader's import is bound first (nested, inside the
+// title's own resolve). Hooking the loader's import sees every dispatch that flows through it;
+// hooking the title's import as well would forward the loader's calls to the upscaler's
+// function (or vice versa), so a second distinct real address is left unhooked and logged.
+static void* maybe_hook_ffx_dispatch(Module& m, const std::string& dll, void* real) {
+    if (!real) return real;
+    // Import descriptors vary in case; the export name itself is case-sensitive (checked by
+    // the caller, which only calls here for name == "ffxDispatch").
+    std::string lower_dll = dll;
+    for (char& c : lower_dll)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (lower_dll != "amd_fidelityfx_upscaler_xbox.dll" && lower_dll != "amd_fidelityfx_loader_xbox.dll")
+        return real;
+    if (!patch_switch_on("LEONIDA_FSR_FG")) {
+        say_patch_off("LEONIDA_FSR_FG", "the FSR frame-generation hook");
+        return real;
+    }
+    auto& capture = leonida::ffx_frame_capture();
+    if (const auto existing = capture.real_dispatch()) {
+        if (reinterpret_cast<void*>(existing) == real)
+            return reinterpret_cast<void*>(&leonida::ffx_dispatch_wrapper);
+        static bool said_second = false;
+        if (!said_second) {
+            said_second = true;
+            std::fprintf(stderr,
+                         "[rt] loader: ffxDispatch from %s left unhooked (the hook already follows another "
+                         "ffxDispatch); calls through it are not captured\n",
+                         dll.c_str());
+        }
+        return real;
+    }
+    capture.set_real_dispatch(reinterpret_cast<leonida::ffx::PfnDispatch>(real));
+    std::fprintf(stderr,
+                 "[rt] loader: ffxDispatch hook installed for %s (imported by %s): upscale dispatches are "
+                 "captured, then forwarded (LEONIDA_FSR_FG=0 disables it)\n",
+                 dll.c_str(), m.name.c_str());
+    return reinterpret_cast<void*>(&leonida::ffx_dispatch_wrapper);
 }
 
 // One in-line tripwire at world phase init: `cmp byte ptr [rip+...], 1; jne 0x142474606; ...; 0x142474606: int3`.
@@ -3127,8 +3176,17 @@ void Loader::bind_imports(Module& m) {
             }
             if (iat_rva < headers_end)
                 throw std::runtime_error(m.name + ": an import address table lands in the headers");
+            // The ffxDispatch hook (Phase 5, FSR frame generation): a static import of ffxDispatch
+            // from either FSR DLL gets the wrapper instead of the real export, so the upscale
+            // dispatch descriptor is captured before it is forwarded. Only a real module export
+            // is wrapped (Binding::Module) — never a shim or an unimplemented thunk. First
+            // distinct real address wins (see maybe_hook_ffx_dispatch); later distinct imports
+            // stay unhooked.
+            void* target = resolve(m, dll, name, ord, by_ord);
+            if (!by_ord && name == "ffxDispatch" && m.imports.back().binding == Binding::Module)
+                target = maybe_hook_ffx_dispatch(m, dll, target);
             at<IMAGE_THUNK_DATA64>(m.base, static_cast<uint32_t>(iat_rva))->u1.Function =
-                reinterpret_cast<uint64_t>(resolve(m, dll, name, ord, by_ord));
+                reinterpret_cast<uint64_t>(target);
             if (delayed && startup_trace::enabled() && m.imports.back().binding == Binding::Unimplemented)
                 startup_trace::event("delay_import_unimplemented",
                                      "\"module\":" + startup_trace::quote(m.name) + ",\"import\":" +

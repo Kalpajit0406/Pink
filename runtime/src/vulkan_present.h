@@ -54,6 +54,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -111,6 +112,24 @@ inline bool blit_unsupported_format(VkFormat format) {
         return format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK;
     }
 }
+
+// One word for a present mode, for the recreate() log line. The value is in the pinned 1.4.363 headers; the
+// guard is for a stale-header build only.
+#ifndef VK_PRESENT_MODE_FIFO_LATEST_READY_KHR
+#define VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ((VkPresentModeKHR)1000361000)
+#endif
+inline const char* present_mode_name(VkPresentModeKHR mode) {
+    switch (mode) {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "MAILBOX";
+    case VK_PRESENT_MODE_FIFO_KHR: return "FIFO";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
+    case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR: return "SHARED_DEMAND_REFRESH";
+    case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: return "SHARED_CONTINUOUS_REFRESH";
+    case VK_PRESENT_MODE_FIFO_LATEST_READY_KHR: return "FIFO_LATEST_READY";
+    default: return "?";
+    }
+}
 }  // namespace detail
 
 class VulkanPresenter {
@@ -119,10 +138,12 @@ public:
                     VkPhysicalDevice physical, VkQueue queue, std::uint32_t family, VkSurfaceKHR surface,
                     bool swapchain_maintenance1 = false,
                     std::function<VkExtent2D()> extent_fn = nullptr,
-                    std::function<VkSurfaceKHR()> recreate_surface_fn = nullptr)
+                    std::function<VkSurfaceKHR()> recreate_surface_fn = nullptr,
+                    bool present_wait = false, bool fifo_latest_ready = false, bool no_tear = false)
         : context_(context), instance_(instance), physical_(physical), queue_(queue), surface_(surface),
           maintenance1_(swapchain_maintenance1), extent_fn_(std::move(extent_fn)),
-          recreate_surface_fn_(std::move(recreate_surface_fn)) {
+          recreate_surface_fn_(std::move(recreate_surface_fn)), present_wait_(present_wait),
+          fifo_latest_ready_(fifo_latest_ready), no_tear_(no_tear) {
 #define LEONIDA_INSTANCE_FN(name) name##_ = reinterpret_cast<PFN_##name>(get_instance(instance, #name));
         LEONIDA_INSTANCE_FN(vkGetPhysicalDeviceSurfaceSupportKHR)
         LEONIDA_INSTANCE_FN(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)
@@ -148,6 +169,11 @@ public:
         LEONIDA_DEVICE_FN(vkDestroyFence)
         LEONIDA_DEVICE_FN(vkWaitForFences)
         LEONIDA_DEVICE_FN(vkResetFences)
+        // VK_KHR_present_wait: only loaded when the device enabled it (present_wait_); a null pointer then means
+        // the waiter has nothing to wait on, never a missing symbol. Guarded for a header without the extension.
+#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+        if (present_wait_) LEONIDA_DEVICE_FN(vkWaitForPresentKHR)
+#endif
 #undef LEONIDA_DEVICE_FN
         if (!vkCreateSwapchainKHR_ || !vkQueuePresentKHR_ || !vkCmdBlitImage_ || !vkCreateFence_) return;
 
@@ -219,6 +245,7 @@ public:
             release(swapchain_);
         }
         swapchain_ = VK_NULL_HANDLE;
+        note_swapchain_replaced(VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR);
         // A capture still pending has its copy complete once the queue is idle: write it before the buffer goes.
         finish_pending_capture();
         release_capture();
@@ -247,6 +274,47 @@ public:
     // for it, else VK_PRESENT_MODE_MAX_ENUM_KHR: ImmediateThresholdPercent cannot be honoured then.
     VkPresentModeKHR tear_mode() const { return tear_mode_; }
     bool tear_supported() const { return tear_mode_ != VK_PRESENT_MODE_MAX_ENUM_KHR; }
+    // The swapchain's base present mode (FIFO, FIFO_LATEST_READY, MAILBOX or IMMEDIATE), as chosen at the last
+    // recreate(): the unpaced-present test asserts it is never IMMEDIATE under NO_TEAR.
+    VkPresentModeKHR present_mode() const { return present_mode_; }
+    // Whether LEONIDA_PRESENT_NO_TEAR=1 was set at creation, and whether the swapchain-maintenance1 extension is
+    // enabled: the threshold log in the Xbox shim names which of the three (no-tear, no maintenance1, no mode)
+    // is why a late frame waits.
+    bool no_tear() const { return no_tear_; }
+    bool maintenance1() const { return maintenance1_; }
+    // VK_KHR_present_wait + VK_KHR_present_id are enabled on the device and vkWaitForPresentKHR is loaded.
+    bool present_wait_supported() const {
+#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+        return present_wait_ && vkWaitForPresentKHR_ != nullptr;
+#else
+        return false;
+#endif
+    }
+    // The present id of the most recent present queued on the current swapchain (0: none yet), and the generation
+    // it belongs to (bumped on every swapchain replacement, so a waiter can tell its id is retired).
+    std::uint64_t last_present_id() const { return last_present_id_.load(std::memory_order_acquire); }
+    std::uint64_t present_generation() const { return present_generation_.load(std::memory_order_acquire); }
+    // Waits (up to `timeout_ns`, never UINT64_MAX) for the present `id` of swapchain generation `generation` to
+    // be shown. VK_ERROR_OUT_OF_DATE_KHR at once when the generation is no longer current (the swapchain was
+    // replaced) or there is no swapchain; VK_TIMEOUT when the present has not shown yet; VK_SUCCESS when it has.
+    // Never holds present_mutex_: a present must not wait behind a wait. The swapchain is not destroyed while
+    // a wait is in flight (release() takes wait_mutex_ exclusively).
+    VkResult wait_for_present(std::uint64_t generation, std::uint64_t id, std::uint64_t timeout_ns) const {
+#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+        if (!present_wait_supported()) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        std::shared_lock lock(wait_mutex_);
+        if (present_generation_.load(std::memory_order_acquire) != generation) return VK_ERROR_OUT_OF_DATE_KHR;
+        const VkSwapchainKHR swapchain = wait_swapchain_.load(std::memory_order_acquire);
+        if (!swapchain || present_generation_.load(std::memory_order_acquire) != generation)
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        return vkWaitForPresentKHR_(context_.device(), swapchain, id, timeout_ns);
+#else
+        (void)generation;
+        (void)id;
+        (void)timeout_ns;
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
+    }
     // Whether the last present was queued in the tearing mode, and how many were.
     // A present queued behind held work (see submit()) is reported as not tearing.
     bool last_present_tore() const { return last_tore_; }
@@ -641,6 +709,24 @@ private:
         const bool tearing = false;
         (void)tear;
 #endif
+#ifdef VK_KHR_PRESENT_ID_EXTENSION_NAME
+        // VK_KHR_present_id: every present carries a strictly increasing id for this swapchain, so the
+        // present-wait thread can ask vkWaitForPresentKHR when it was shown. Assigned here, recorded below only
+        // when the queue took the present: an id for a present the submit refused is skipped (a gap is allowed
+        // — ids only have to increase, never to be consecutive), and the waiter waits for the last recorded
+        // one. 0 means no id (present_wait off).
+        VkPresentIdKHR present_id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+        std::uint64_t present_id_value = 0;
+        if (present_wait_supported()) {
+            present_id_value = present_id_next_++;
+            present_id.swapchainCount = 1;
+            present_id.pPresentIds = &present_id_value;
+            present_id.pNext = present.pNext;
+            present.pNext = &present_id;
+        }
+#else
+        const std::uint64_t present_id_value = 0;
+#endif
         bool show_title = false;
         if (inspect) {
             submit_info.signalSemaphoreCount = 0;  // signal ready only after choosing the image the window will show
@@ -678,6 +764,8 @@ private:
         // is recreated next time, and the caller sees VK_SUCCESS, since its work was submitted.
         if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
             const auto shown = ++presented_;
+            // The present is queued: the waiter may wait for its id.
+            if (present_id_value != 0) last_present_id_.store(present_id_value, std::memory_order_release);
             submit_phases::totals().presents.fetch_add(1, std::memory_order_relaxed);  // frames a second, phase line
             submit_phases::totals().present_serial.fetch_add(1, std::memory_order_relaxed);
             if (dump_.due(shown - 1)) {
@@ -1089,6 +1177,7 @@ private:
             release(swapchain_);
         }
         swapchain_ = VK_NULL_HANDLE;
+        note_swapchain_replaced(VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR);
         if (surface_ && vkDestroySurfaceKHR_) vkDestroySurfaceKHR_(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
         surface_lost_ = true;
@@ -1586,6 +1675,7 @@ private:
                 release(swapchain_);
             }
             swapchain_ = VK_NULL_HANDLE;
+            note_swapchain_replaced(VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR);
             vsync_ = vsync;
             swapchain_srgb_ = srgb;
             swapchain_hdr_req_ = hdr;
@@ -1663,18 +1753,21 @@ private:
         if (vkGetPhysicalDeviceSurfacePresentModesKHR_(physical_, surface_, &count, modes.data()) != VK_SUCCESS || !count)
             return false;
         modes.resize(count);
-#ifndef VK_PRESENT_MODE_FIFO_LATEST_READY_EXT
-#define VK_PRESENT_MODE_FIFO_LATEST_READY_EXT ((VkPresentModeKHR)1000361000)
-#endif
+        // The mode is FIFO_LATEST_READY only when the device enabled its feature (a surface listing the mode is
+        // not enough: the spec requires the feature, and using the value without it trips a validation VUID).
         VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;  // always available
         if (vsync) {
-            // Prefer FIFO_LATEST_READY_EXT (NVIDIA 550+ / Vulkan 1.3) for tear-free pacing without 3:2 judder
-            if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_FIFO_LATEST_READY_EXT) != modes.end()) {
-                mode = VK_PRESENT_MODE_FIFO_LATEST_READY_EXT;
+            // Prefer FIFO_LATEST_READY (NVIDIA 550+ / Vulkan 1.3) for tear-free pacing without 3:2 judder
+            if (fifo_latest_ready_ &&
+                std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) != modes.end()) {
+                mode = VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
             }
         } else {
+            // NO_TEAR: never IMMEDIATE as a base mode — every present would tear until a paced present flips the
+            // swapchain back. MAILBOX, else FIFO (uncapped judder over tearing).
             for (const VkPresentModeKHR wanted : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR})
                 if (std::find(modes.begin(), modes.end(), wanted) != modes.end()) {
+                    if (wanted == VK_PRESENT_MODE_IMMEDIATE_KHR && no_tear_) continue;
                     mode = wanted;
                     break;
                 }
@@ -1719,7 +1812,10 @@ private:
             std::lock_guard lock(context_.submit_mutex());
             release(old);  // retired by the creation attempt, whether or not it succeeded
         }
-        if (created != VK_SUCCESS) return false;
+        if (created != VK_SUCCESS) {
+            note_swapchain_replaced(VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR);
+            return false;
+        }
 
         std::vector<VkImage> images;
         std::vector<VkSemaphore> ready;
@@ -1744,6 +1840,22 @@ private:
 #ifdef LEONIDA_SWAPCHAIN_MAINTENANCE1
         tear_mode_ = tear;
 #endif
+        note_swapchain_replaced(fresh, mode);
+        // One line per swapchain: the surface's modes, the chosen base mode and the tear mode, so a Dell run
+        // settles which bypass (if any) tore frames — an unpaced IMMEDIATE, or a FIFO with no tear mode.
+        {
+            std::string modes_text;
+            for (VkPresentModeKHR m : modes) {
+                if (!modes_text.empty()) modes_text += ' ';
+                modes_text += detail::present_mode_name(m);
+            }
+            std::fprintf(stderr,
+                         "[rt] present: swapchain modes=[%s] chosen=%s tear=%s no_tear=%d maintenance1=%d "
+                         "present_wait=%d vsync=%d %ux%u\n",
+                         modes_text.c_str(), detail::present_mode_name(mode),
+                         detail::present_mode_name(tear_mode_), int(no_tear_), int(maintenance1_),
+                         int(present_wait_supported()), int(vsync), extent.width, extent.height);
+        }
         images_ = std::move(images);
         ready_ = std::move(ready);
         format_ = chosen.format;
@@ -1819,8 +1931,20 @@ private:
     }
 #endif
 
+    // The swapchain changed (a new one, or none): present ids restart at 1 for the new swapchain, and waits for
+    // the old one end (the waiter reads the generation). Called wherever swapchain_ changes, under present_mutex_.
+    void note_swapchain_replaced(VkSwapchainKHR current, VkPresentModeKHR base_mode) {
+        present_mode_ = base_mode;
+        present_id_next_ = 1;
+        wait_swapchain_.store(current, std::memory_order_release);
+        present_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     // Destroys a swapchain that is being replaced (or the last one), with the per-image semaphores that went with it.
     void release(VkSwapchainKHR swapchain) {
+        // No wait may be in flight on this swapchain while it is destroyed: the waiter takes wait_mutex_ shared
+        // for the vkWaitForPresentKHR call, so taking it exclusively here bounds the stall to one wait (100 ms).
+        std::unique_lock wait_lock(wait_mutex_);
         const VkDevice device = context_.device();
         for (VkSemaphore semaphore : ready_)
             if (semaphore) context_.vk.vkDestroySemaphore(device, semaphore, nullptr);
@@ -1838,7 +1962,18 @@ private:
     std::deque<PendingPresent> deferred_;  // presents queued behind held work, in call order
     VkSurfaceKHR surface_;
     bool maintenance1_ = false;  // VK_KHR/EXT_swapchain_maintenance1 (and the surface extension) are enabled
+    bool present_wait_ = false;  // VK_KHR_present_wait + VK_KHR_present_id are enabled on the device
+    bool fifo_latest_ready_ = false;  // VK_KHR/EXT_present_mode_fifo_latest_ready and its feature are enabled
+    bool no_tear_ = false;       // LEONIDA_PRESENT_NO_TEAR=1: never IMMEDIATE, on any path
     VkPresentModeKHR tear_mode_ = VK_PRESENT_MODE_MAX_ENUM_KHR;  // set with the swapchain, see tear_mode()
+    VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;   // base mode of the current swapchain, see present_mode()
+    // Present ids (VK_KHR_present_id): strictly increasing per swapchain, 0 means no id. present_id_next_ is only
+    // touched under present_mutex_ (submit_now, recreate); the rest are atomics for the waiter thread.
+    std::uint64_t present_id_next_ = 1;
+    std::atomic<std::uint64_t> last_present_id_{0};
+    std::atomic<std::uint64_t> present_generation_{0};
+    std::atomic<VkSwapchainKHR> wait_swapchain_{VK_NULL_HANDLE};
+    mutable std::shared_mutex wait_mutex_;  // shared: wait_for_present; exclusive: release() destroys a swapchain
     std::atomic<bool> last_tore_{false};
     std::atomic<std::uint64_t> extent_packed_{0};  // extent_ for readers that must not wait for a present
     std::atomic<std::uint64_t> tear_presents_{0};
@@ -1910,6 +2045,9 @@ private:
     PFN_vkDestroyFence vkDestroyFence_ = nullptr;
     PFN_vkWaitForFences vkWaitForFences_ = nullptr;
     PFN_vkResetFences vkResetFences_ = nullptr;
+#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+    PFN_vkWaitForPresentKHR vkWaitForPresentKHR_ = nullptr;  // VK_KHR_present_wait, loaded when present_wait_
+#endif
 };
 
 } // namespace leonida

@@ -2241,6 +2241,7 @@ private:
         using Watch = SubmissionProgressWatch;
         Watch watch;
         std::uint64_t retired = 0;
+        std::uint64_t submitted = 0;  // (B3) hoisted: the device-lost exit below reports it
         std::int64_t reported_hold = -1;
         std::int64_t busy_since = -1;
         SubmitMutex::GateStats gate_logged;
@@ -2252,12 +2253,28 @@ private:
         // driver has already reset is seen (and its checkpoints read) before a watchdog outside kills the process.
         const auto period = device_fault_ ? std::chrono::milliseconds(250) : std::chrono::milliseconds(1000);
         const unsigned per_10s = unsigned(std::chrono::seconds(10) / period);
+        // (B3) A lost device is terminal for this VkDevice: once the flag is set the
+        // hang timer below can never fire (this loop used to break out silently), and
+        // nothing else exits on loss. End the process here with the stall report,
+        // instead of sitting in DEVICE_LOST with workers still building pipelines.
+        // The Aftermath dump already ran synchronously in mark_device_lost(), or was
+        // triggered by observe() at the call that returned VK_ERROR_DEVICE_LOST.
+        // Unconditional: unlike a hang, a lost device never recovers.
+        auto exit_device_lost = [&](const char* why) {
+            std::fprintf(stderr, "[rt] hang watchdog: device lost (%s): submitted ticket %llu, retired %llu: "
+                                 "ending the process\n",
+                         why, static_cast<unsigned long long>(submitted),
+                         static_cast<unsigned long long>(retired));
+            device_fault_->report_stall("device lost", submitted, retired);
+            std::fflush(stderr);
+            std::_Exit(0x47);  // 'HANG' (portable immediate process termination)
+        };
         while (!stop.stop_requested()) {
             timer.wait_for(timer_lock, stop, period, [] { return false; });
-            if (stop.stop_requested() || is_device_lost()) break;
+            if (stop.stop_requested()) break;
+            if (is_device_lost()) exit_device_lost("flag set");
             auto state = Watch::State::submit_lock_busy;
             VkResult result = VK_SUCCESS;
-            std::uint64_t submitted;
             {
                 // Keep queue timelines alive as in completed_retire_ticket(). A submit or idle wait
                 // blocked inside the driver can hold this mutex indefinitely. Under heavy submission one try finds
@@ -2269,7 +2286,10 @@ private:
                 }
                 submitted = submitted_retire_ticket();
                 if (lock.owns_lock()) {
-                    if (is_device_lost()) break;
+                    if (is_device_lost()) {
+                        lock.unlock();  // (B3) report_stall must not run under the submit lock
+                        exit_device_lost("flag set while sampling");
+                    }
                     retired = poll_retirement_locked(result);
                     state = retired < submitted ? Watch::State::pending : Watch::State::idle;
                 }
@@ -2299,7 +2319,7 @@ private:
             }
             if (result == VK_ERROR_DEVICE_LOST) {
                 mark_device_lost();
-                break;
+                exit_device_lost("counter query returned VK_ERROR_DEVICE_LOST");
             }
             // A failed counter query does not measure GPU progress.
             if (result != VK_SUCCESS) state = Watch::State::idle;

@@ -992,6 +992,55 @@ inline long long pipeline_budget_ms() {
     return budget;
 }
 
+// LEONIDA_PIPELINE_FRAME_BUDGET_GRAPHICS_MS / LEONIDA_PIPELINE_FRAME_BUDGET_COMPUTE_MS: how long one
+// PipelineCompiles batch (one execute_now submission's compile pass) may spend waiting on builds of that
+// type before the remaining jobs of that type are dropped for this submission (their commands are skipped
+// and retried on a later submission, like the 12 ms/list budget above). DexNom-style defaults: 4 s graphics,
+// 12 s compute. 0 disables the budget for that type (unbounded, the old behaviour); negative means the
+// default. The numbers are the draft's, unmeasured in this tree — the only measured neighbours are 12 ms/list,
+// the 5 s compile-gate cap, graphics creates ~4.5 s each and large compute 30-220 s — so measure
+// `compile_us` per pipeline (CompileTrace) before tuning. A single compile already in flight is never
+// interrupted; the budget only decides whether to START another one. Scoped per batch (pass 0 and pass 1
+// each get their own budget): pass 1 normally compiles nothing, since pass 0 built everything, but a job
+// dropped in pass 0 is not recompiled in pass 1 — the prior batch's dropped flag propagates (see
+// PipelineCompiles::was_dropped), so the worst case is 2x per submission only when pass 1 finds NEW
+// unbuilt pipelines, which re-prepare against changed resources rarely produces.
+inline long long pipeline_frame_budget_graphics_ms() {
+    static const long long budget = [] {
+#ifdef _WIN32
+        char text[24]{};
+        std::size_t length = 0;
+        if (getenv_s(&length, text, sizeof text, "LEONIDA_PIPELINE_FRAME_BUDGET_GRAPHICS_MS") != 0 || length <= 1)
+            return 4000LL;
+        const long long parsed = std::atoll(text);
+#else
+        const char* text = std::getenv("LEONIDA_PIPELINE_FRAME_BUDGET_GRAPHICS_MS");
+        if (!text) return 4000LL;
+        const long long parsed = std::atoll(text);
+#endif
+        return parsed < 0 ? 4000LL : parsed;
+    }();
+    return budget;
+}
+
+inline long long pipeline_frame_budget_compute_ms() {
+    static const long long budget = [] {
+#ifdef _WIN32
+        char text[24]{};
+        std::size_t length = 0;
+        if (getenv_s(&length, text, sizeof text, "LEONIDA_PIPELINE_FRAME_BUDGET_COMPUTE_MS") != 0 || length <= 1)
+            return 12000LL;
+        const long long parsed = std::atoll(text);
+#else
+        const char* text = std::getenv("LEONIDA_PIPELINE_FRAME_BUDGET_COMPUTE_MS");
+        if (!text) return 12000LL;
+        const long long parsed = std::atoll(text);
+#endif
+        return parsed < 0 ? 12000LL : parsed;
+    }();
+    return budget;
+}
+
 // Per-thread and reset at the start of every replayed list: replay runs one thread per queue, and a list is the unit
 // a frame is submitted in.
 inline long long& pipeline_budget_spent_us() {
@@ -1029,6 +1078,16 @@ inline ReplayResult unresolved_at(int line) {
             std::fprintf(stderr, "[rt] replay: unresolved resource at vulkan_replay.h:%d (x%u)\n", line, count);
     }
     return ReplayResult::unresolved_resource;
+}
+
+// A pipeline dropped past the per-batch frame budget: loud, throttled, like unresolved_at above. The
+// command that needed it is skipped this submission and retried on a later one — a drop is not a failure.
+inline void note_pipeline_dropped(bool graphics, long long elapsed_ms) {
+    static std::atomic<unsigned> seen{0};
+    const unsigned count = seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((count & (count - 1)) == 0)
+        std::fprintf(stderr, "[rt] replay: pipeline dropped past frame budget (%s, %lld ms elapsed, x%u)\n",
+                     graphics ? "graphics" : "compute", elapsed_ms, count);
 }
 
 // LOCAL DIAGNOSTIC, as unresolved_at: which check called a command list unsupported (the whole list is then not
@@ -1072,6 +1131,10 @@ public:
     }
     std::size_t size() const { return jobs_.size(); }
     VkPipeline built(Ticket ticket) const { return jobs_[ticket - 1].built; }
+    // Whether the job was dropped past the frame budget instead of compiled: its commands are skipped
+    // this submission (see check_compiled_pipelines / finish_compiled_pipelines), not failed. A dropped
+    // job is never retried in this batch, and the next batch (pass 1, via `prior`) inherits the drop.
+    bool dropped(Ticket ticket) const { return jobs_[ticket - 1].dropped; }
     const std::vector<Use>& uses() const { return uses_; }  // in the order of the commands
 
     // Whether this batch already attempted (pipeline, flags); writes its outcome (built handle or VK_NULL_HANDLE) to `out`.
@@ -1091,15 +1154,48 @@ public:
         return lookup(job.graphics, job.compute, job.flags, unused);
     }
 
+    // Whether a prior batch dropped (past its frame budget) the job named by (graphics, compute, flags).
+    // Pass 1 inherits the drop instead of recompiling the job with a fresh budget, which would defeat it.
+    bool was_dropped(const GraphicsPipeline* graphics, const ComputePipeline* compute, std::uint32_t flags) const {
+        const void* const pipeline = graphics ? static_cast<const void*>(graphics) : compute;
+        const auto it = tickets_.find({pipeline, flags});
+        if (it == tickets_.end()) return false;
+        return jobs_[it->second - 1].dropped;
+    }
+
     // Compiles all of them through run(count, job) (PipelineWorkers::run). The large ones share budget() bytes of memory:
     // the largest first, as many at once as their estimates fit, one at least; while the next one does not fit, the
     // others are compiled first. No budget, or 0: the large ones one after another, as without workers, beside the others.
     template<typename Run>
     void build(Run&& run, const std::function<std::uint64_t()>& read_budget = {},
                const PipelineCompiles* prior = nullptr) {
+        // Per-batch frame budget (item 1): the wall time this batch may spend waiting on builds of
+        // each type. A job whose type's budget is spent when it would be taken is dropped, not compiled.
+        const auto batch_start = std::chrono::steady_clock::now();
+        const long long graphics_budget_ms = pipeline_frame_budget_graphics_ms();
+        const long long compute_budget_ms = pipeline_frame_budget_compute_ms();
+        const auto elapsed_ms = [&] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                         batch_start)
+                .count();
+        };
+        const auto budget_spent = [&](const Job& job) {
+            const long long budget = job.graphics ? graphics_budget_ms : compute_budget_ms;
+            return budget > 0 && elapsed_ms() >= budget;
+        };
+        const auto drop = [&](std::size_t i) {
+            Job& job = jobs_[i];
+            job.dropped = true;
+            note_pipeline_dropped(job.graphics != nullptr, elapsed_ms());
+        };
         std::vector<std::size_t> single, large;
         for (std::size_t i = 0; i < jobs_.size(); ++i) {
-            if (prior && prior->lookup(jobs_[i].graphics, jobs_[i].compute, jobs_[i].flags, jobs_[i].built)) continue;
+            if (prior && prior->lookup(jobs_[i].graphics, jobs_[i].compute, jobs_[i].flags, jobs_[i].built)) {
+                // A job the prior batch dropped stays dropped: recompiling it with a fresh
+                // budget would defeat the drop.
+                if (prior->was_dropped(jobs_[i].graphics, jobs_[i].compute, jobs_[i].flags)) jobs_[i].dropped = true;
+                continue;
+            }
             (is_large(jobs_[i]) ? large : single).push_back(i);
         }
         if (single.empty() && large.empty()) return;
@@ -1124,16 +1220,39 @@ public:
         run(lanes + single.size(), [&](std::size_t i) {
             std::unique_lock lock(mutex);
             if (i >= lanes) {
-                if (next_single == single.size()) return;  // a lane has taken it
-                const std::size_t index = single[next_single++];
-                lock.unlock();
-                compile(index);
-                return;
+                // Take singles until one is compiled (or none is left): a single whose type's
+                // frame budget is spent is dropped, and the next single — possibly the other
+                // type, whose budget may remain — is tried.
+                for (;;) {
+                    if (next_single == single.size()) return;  // a lane has taken it
+                    const std::size_t index = single[next_single];
+                    if (budget_spent(jobs_[index])) {
+                        drop(index);
+                        ++next_single;
+                        continue;
+                    }
+                    ++next_single;
+                    lock.unlock();
+                    compile(index);
+                    return;
+                }
             }
             while (next_large < large.size()) {
+                // A large job whose type's frame budget is spent is dropped, not compiled.
+                if (budget_spent(jobs_[large[next_large]])) {
+                    drop(large[next_large]);
+                    ++next_large;
+                    continue;
+                }
                 const std::uint64_t need = estimate(jobs_[large[next_large]]);
                 const bool fits = !compiling || reserved + need <= budget;
                 if (!fits && next_single < single.size()) {
+                    // The single taken while a large job waits for room is budget-checked too.
+                    if (budget_spent(jobs_[single[next_single]])) {
+                        drop(single[next_single]);
+                        ++next_single;
+                        continue;
+                    }
                     const std::size_t index = single[next_single++];
                     lock.unlock();
                     compile(index);
@@ -1156,18 +1275,41 @@ public:
     // failed indirect dispatch, or any failed dispatch under strict_replay()). Matches serial prepare() short-circuit
     // semantics while allowing the caller to compile outside resource_mutex_.
     void build_serial(const PipelineCompiles* prior = nullptr) {
+        // Same per-batch frame budget as build() above, serially: a job whose type's budget
+        // is spent is dropped, not compiled, and the next use is tried.
+        const auto batch_start = std::chrono::steady_clock::now();
+        const long long graphics_budget_ms = pipeline_frame_budget_graphics_ms();
+        const long long compute_budget_ms = pipeline_frame_budget_compute_ms();
+        const auto elapsed_ms = [&] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                         batch_start)
+                .count();
+        };
+        const auto budget_spent = [&](const Job& job) {
+            const long long budget = job.graphics ? graphics_budget_ms : compute_budget_ms;
+            return budget > 0 && elapsed_ms() >= budget;
+        };
         std::vector<bool> done(jobs_.size(), false);
         for (const Use& use : uses_) {
             const std::size_t i = use.ticket - 1;
             if (!done[i]) {
                 done[i] = true;
                 Job& job = jobs_[i];
-                if (!prior || !prior->lookup(job.graphics, job.compute, job.flags, job.built)) {
-                    job.built =
-                        job.graphics ? job.graphics->variant(job.flags) : job.compute->build(job.compute->build_context);
+                if (prior && prior->was_dropped(job.graphics, job.compute, job.flags)) {
+                    job.dropped = true;
+                } else if (!prior || !prior->lookup(job.graphics, job.compute, job.flags, job.built)) {
+                    if (budget_spent(job)) {
+                        job.dropped = true;
+                        note_pipeline_dropped(job.graphics != nullptr, elapsed_ms());
+                    } else {
+                        job.built = job.graphics ? job.graphics->variant(job.flags)
+                                                 : job.compute->build(job.compute->build_context);
+                    }
                 }
             }
-            if (!jobs_[i].built && (use.user == User::draw || use.user == User::indirect_dispatch || strict_replay()))
+            // A dropped job is a skip, not a failure: it must not stop the serial build.
+            if (!jobs_[i].built && !jobs_[i].dropped &&
+                (use.user == User::draw || use.user == User::indirect_dispatch || strict_replay()))
                 return;
         }
     }
@@ -1178,6 +1320,7 @@ private:
         const ComputePipeline* compute;
         std::uint32_t flags;
         VkPipeline built = VK_NULL_HANDLE;
+        bool dropped = false;  // past the frame budget: skipped this submission, not failed, not retried
     };
     static bool is_large(const Job& job) { return job.graphics ? job.graphics->large : job.compute->large; }
     static std::uint64_t estimate(const Job& job) {
@@ -3150,6 +3293,10 @@ inline ReplayResult check_compiled_pipelines(const PipelineCompiles& compiles, R
                                              const PipelineCompiles* prior = nullptr) {
     for (const PipelineCompiles::Use& use : compiles.uses()) {
         if (compiles.built(use.ticket)) continue;
+        // A job dropped past the frame budget is a skip, not a failure: the command that
+        // needs it is dropped in finish_compiled_pipelines below, and a later submission
+        // retries it.
+        if (compiles.dropped(use.ticket)) continue;
         if (use.user == PipelineCompiles::User::draw) return unsupported_at(__LINE__);
         if (use.user == PipelineCompiles::User::indirect_dispatch || strict_replay()) return unresolved_at(__LINE__);
         if (!prior || !prior->contains_ticket(compiles, use.ticket)) unresolved_at(__LINE__);
@@ -3162,10 +3309,20 @@ inline ReplayResult finish_compiled_pipelines(const PipelineCompiles& compiles, 
     const ReplayResult checked = check_compiled_pipelines(compiles, result, prior);
     if (checked != ReplayResult::success) return checked;
     for (PreparedList& list : lists) {
-        for (detail::Prepared& command : list.commands)
-            if (command.compile) command.pipeline.pipeline = compiles.built(command.compile);
-        for (std::size_t i = 0; i < list.draw_count; ++i)
-            if (list.draws[i].compile) list.draws[i].pipeline = compiles.built(list.draws[i].compile);
+        for (detail::Prepared& command : list.commands) {
+            if (!command.compile) continue;
+            command.pipeline.pipeline = compiles.built(command.compile);
+            // A dropped pipeline leaves the command with no pipeline: mark the prepared
+            // copy skipped (the registered pipeline is untouched — this is a copy), so the
+            // indirect-dispatch emit guard drops it. Direct dispatches already skip a null
+            // pipeline at emit.
+            if (!command.pipeline.pipeline && compiles.dropped(command.compile)) command.pipeline.skipped = true;
+        }
+        for (std::size_t i = 0; i < list.draw_count; ++i) {
+            if (!list.draws[i].compile) continue;
+            list.draws[i].pipeline = compiles.built(list.draws[i].compile);
+            if (!list.draws[i].pipeline && compiles.dropped(list.draws[i].compile)) list.draws[i].skipped = true;
+        }
     }
     return checked;
 }

@@ -43,6 +43,7 @@
 #include "startup_trace.h"
 #include "xmem.h"
 #include "../src/fault_worker.h"
+#include "../src/dstorage_restream.h"  // on-fault restream (item 5)
 #include "placed_image_map_note.h"
 #include "../src/dstorage_trace.h"
 #include "../src/gpu_label_memory.h"
@@ -1733,19 +1734,48 @@ LONG CALLBACK physical_page_fault(EXCEPTION_POINTERS* info) {
                     leonida::sotm::page_table().recommit_on_fault(page64, access == 0);
                     committed = true;
                     answered = true;
+                    // (item 5) On-fault restream, read faults only (a write fault self-fills). The page was
+                    // recommitted empty above; replay the request that wrote it (re-read + decode, capped at
+                    // 16 MiB per side) and copy the faulting page's 64 KiB slice in before the instruction
+                    // resumes, then flip the page to BothClean -- keeping the ColdShared pin recommit_on_fault
+                    // set, so the handoff never decommits it again. Any failure leaves the zeros and logs the
+                    // reason: the restream is best-effort, never a new fault. It runs under g_fault_lock
+                    // exclusively, bounded by the caps, with pre-reserved staging and no runtime locks (see
+                    // dstorage_restream.h); the provenance copy is taken under prov_mutex_ first.
+                    bool restreamed = false;
+                    char restream_reason[64]{};
+                    if (access == 0) {
+                        leonida::sotm::Provenance prov{};
+                        wchar_t path_buf[512]{};
+                        if (leonida::sotm::page_table().copy_provenance(page64, prov, path_buf, 512)) {
+                            restreamed = leonida::dstorage::restream_page(
+                                page64, prov, path_buf, restream_reason, sizeof(restream_reason));
+                            if (restreamed) leonida::sotm::page_table().mark_restreamed(page64);
+                        } else {
+                            std::strncpy(restream_reason, "restream-no-provenance",
+                                         sizeof(restream_reason) - 1);
+                        }
+                    }
                     // (2.7) Name it: this page was decommitted (the GPU owns the only good copy) and is now
-                    // recommitted as zeros. A read fault leaves it EvictedRestreamable with its provenance
-                    // kept, so it can be restreamed; a write fault leaves it BothDirty for the faulting write
-                    // to fill. Until the restream exists, a read here returns zeros -- loud, so the next crash
-                    // log shows which page it was. Fires at most once per page per decommit: after a read
-                    // fault the page is ColdShared and the handoff never decommits it again.
-                    char device_note[256];
+                    // recommitted. A read fault restreams the real bytes when the provenance can rebuild them,
+                    // else leaves it EvictedRestreamable as zeros with the reason logged; a write fault leaves
+                    // it BothDirty for the faulting write to fill. Fires at most once per page per decommit:
+                    // after a read fault the page is ColdShared and the handoff never decommits it again.
+                    char device_note[512];
                     char* d = append_text(device_note, "[rt] xmem: DeviceOnly page ");
                     d = append_number(d, page64, true);
-                    d = append_text(d, access == 0 ? " recommitted as zeros on a read fault (EvictedRestreamable, "
-                                                      "provenance kept, needs a restream)"
-                                                    : " recommitted on a write fault (BothDirty, the faulting "
-                                                      "write fills it)");
+                    if (access == 0) {
+                        if (restreamed) {
+                            d = append_text(d, " restreamed from package (BothClean, ColdShared pin kept)");
+                        } else {
+                            d = append_text(d, " recommitted as zeros on a read fault (EvictedRestreamable, ");
+                            d = append_text(d, restream_reason);
+                            d = append_text(d, ")");
+                        }
+                    } else {
+                        d = append_text(d, " recommitted on a write fault (BothDirty, the faulting "
+                                            "write fills it)");
+                    }
                     *d++ = '\n';
                     DWORD dwritten = 0;
                     WriteFile(GetStdHandle(STD_ERROR_HANDLE), device_note, static_cast<DWORD>(d - device_note),
@@ -1828,6 +1858,8 @@ bool install_physical_page_fault_handler() {
         placeholder_api();
         leonida::host_heap::handle();
         leonida::geometry_writes::state();
+        leonida::dstorage::warm_restream_staging();  // (item 5) reserves the restream staging + loads
+                                                     // the BCPack calibration outside the handler
         char flag[4]{};
         g_pool_zero_pages = GetEnvironmentVariableA("LEONIDA_POOL_ZERO_PAGES", flag, sizeof(flag)) == 1 && flag[0] == '1';
         return AddVectoredExceptionHandler(1, &physical_page_fault) != nullptr;
