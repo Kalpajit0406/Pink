@@ -11489,6 +11489,58 @@ public:
     static constexpr GUID kTag{0x8d2f6c14, 0xb0e7, 0x4a93, {0x9c, 0x58, 0x1f, 0x4a, 0x7e, 0x3b, 0x6d, 0x20}};
     explicit PipelineState(DeviceState& device) : device_(device) { ++live_pipeline_state_count; }
 
+    // Precompile (item 3): a graphics pipeline whose stages are already resolved to library entries,
+    // with no title bytecode to resolve from. `entries` is in stage-table slot order (VS or MS, GS,
+    // PS), null where the slot is absent; `mesh` selects the MS stage table (slot 0 is MS, not VS).
+    struct ResolvedStages {
+        std::array<const leonida::ShaderEntry*, 3> entries{};
+        bool mesh = false;
+    };
+
+    // Builds a graphics pipeline from pre-resolved library entries + a reconstructed desc (the
+    // bytecode fields are ignored). Precompile only: the PSO has no arena code base and is destroyed
+    // after build(); it must not be used for draws.
+    HRESULT create_graphics_resolved(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const ResolvedStages& resolved) {
+        return create_graphics(desc, nullptr, nullptr, nullptr, false, &resolved);
+    }
+
+    // Precompile (item 3): force the build of a pipeline create_graphics left unbuilt (a lazy
+    // pipeline), or return the pipeline create_graphics already built eagerly. The build lands in
+    // the gr- journal, which is the point: the next boot finds it there instead of compiling it.
+    VkPipeline build_now() {
+        if (graphics_.pipeline) return graphics_.pipeline;
+        VkPipeline pipeline = build(0, "precompile");
+        if (pipeline) graphics_.pipeline = pipeline;
+        return pipeline;
+    }
+
+    // What the manifest recorder needs for this graphics pipeline (item 3): the resolved stage
+    // identities (entry name + the hash create_graphics resolved by), the generated-stage flags,
+    // the per-stage subgroup requests, and the eager-build time. The desc-derived fields are the
+    // record site's (it holds the desc).
+    void fill_recorded_graphics(leonida::offline::RecordedPipeline& record) const {
+        record.mesh = recipe_.mesh;
+        record.lazy = lazy_;
+        record.rect_capable = rectangle_capable_;
+        record.depth24 = depth24_fragment_;
+        record.f16_linked = f16_linked_;
+        record.rgba4_mask = rgba4_mask_;
+        record.dual_source = dual_source_;
+        record.compile_us = compile_us_;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const leonida::ShaderEntry* entry = stage_entries_[i];
+            record.stage_names[i] = entry ? entry->name : std::string{};
+            // The hash create_graphics resolved by: the FSSM program's SHA-256, or the raw bytes'
+            // SHA-256 for a bare FSPX program (get_shader_words reads the same two fields).
+            const std::string hash =
+                entry ? (!entry->fssm_sha256.empty() ? entry->fssm_sha256 : entry->fspx_code_sha256) : std::string{};
+            record.stages.push_back(hash);
+            record.stage_fspx[i] = entry && entry->fssm_sha256.empty() ? std::uint32_t{1} : std::uint32_t{0};
+            record.subgroup_sizes[i] =
+                static_cast<std::uint32_t>(recipe_.required_sizes[i].requiredSubgroupSize);
+        }
+    }
+
     // Object::Release at zero references. Background builds hold no reference to the PSO: its queued ones are dropped
     // here. One already running (a vkCreate*Pipelines in the driver, minutes for some modules) is not waited for: the
     // PSO is deleted on the worker when that build returns, so the title's Release returns now. The device reference
@@ -11691,10 +11743,13 @@ public:
         if (seen.insert(line).second) std::fprintf(stderr, "%s\n", line);
     }
     HRESULT create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const D3D12_SHADER_BYTECODE* ms = nullptr,
-                            const D3D12_SHADER_BYTECODE* as = nullptr, const StencilFaceMasks* back_masks = nullptr, bool depth_bounds = false) {
+                            const D3D12_SHADER_BYTECODE* as = nullptr, const StencilFaceMasks* back_masks = nullptr, bool depth_bounds = false,
+                            const ResolvedStages* resolved = nullptr) {
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
-        const bool mesh = ms && ms->pShaderBytecode && ms->BytecodeLength;
+        // Precompile (item 3): the stages are already resolved to library entries and there is no
+        // bytecode; `mesh` comes from the record, not from an ms blob.
+        const bool mesh = resolved ? resolved->mesh : (ms && ms->pShaderBytecode && ms->BytecodeLength);
         if (as && as->pShaderBytecode && as->BytecodeLength) {
             return stream_unsupported("amplification shaders are not supported; stream subobject",
                                       D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS);
@@ -11702,7 +11757,7 @@ public:
         if (mesh && (desc.VS.BytecodeLength || desc.HS.BytecodeLength || desc.DS.BytecodeLength ||
                      desc.GS.BytecodeLength || desc.StreamOutput.NumEntries))
             return E_INVALIDARG;  // D3D12: a mesh PSO has no vertex, tessellation or geometry stage
-        if (!mesh && (!desc.VS.pShaderBytecode || !desc.VS.BytecodeLength)) return E_INVALIDARG;
+        if (!mesh && !resolved && (!desc.VS.pShaderBytecode || !desc.VS.BytecodeLength)) return E_INVALIDARG;
         if (mesh && (!device_.info.mesh_shader || !vk.vkCmdDrawMeshTasksEXT)) {
             return stream_unsupported("mesh-shader PSOs need VK_EXT_mesh_shader, which the device has not enabled; stage", 1);
         }
@@ -11800,7 +11855,10 @@ public:
             std::vector<std::uint8_t> fssm;
             std::vector<std::uint32_t> words;
         };
-        Stage stages[3] = {mesh ? Stage{"ms", VK_SHADER_STAGE_MESH_BIT_EXT, *ms}
+        // A resolved precompile has no ms blob: the stage's code reference is an empty bytecode
+        // (the resolution loop below takes the entry from `resolved`, never from the code).
+        static const D3D12_SHADER_BYTECODE empty_code{};
+        Stage stages[3] = {mesh ? Stage{"ms", VK_SHADER_STAGE_MESH_BIT_EXT, resolved ? empty_code : *ms}
                                 : Stage{"vs", VK_SHADER_STAGE_VERTEX_BIT, desc.VS},
                            {"gs", VK_SHADER_STAGE_GEOMETRY_BIT, desc.GS},
                            {"ps", VK_SHADER_STAGE_FRAGMENT_BIT, desc.PS}};
@@ -11854,45 +11912,55 @@ public:
                                                 desc.RasterizerState.SlopeScaledDepthBias,
                                                 desc.RasterizerState.DepthBiasClamp,packed16_fallback?65535.0f:16777215.0f};
         for (Stage& stage : stages) {
-            if (!stage.code.pShaderBytecode || !stage.code.BytecodeLength) continue;  // no PS: depth only
-            const std::span<const std::uint8_t> raw_bytes{
-                static_cast<const std::uint8_t*>(stage.code.pShaderBytecode), stage.code.BytecodeLength};
-            stage.fssm = leonida::fssm_program(raw_bytes);
-            const bool vertex = stage.bit == VK_SHADER_STAGE_VERTEX_BIT;
-            if (!stage.fssm.empty()) {
-                const std::string hash = leonida::sha256_hex(stage.fssm);
-                // Containers with the same program can differ in their input signature or bindings: a VS must have its
-                // inputs fed by this input layout (else the layout check below reports it).
-                stage.entry = pick_entry(library->candidates(stage.name, hash), [&](const leonida::ShaderEntry& e) {
-                    return !vertex || layout_feeds(e, desc.InputLayout);
-                });
-                if (!stage.entry) {
-                    std::fprintf(stderr, "[rt] d3d12: no translated %s for FSSM sha256 %s\n", stage.name, hash.c_str());
-                    if (d3d12_trace::enabled())
-                        std::fprintf(stderr, "[rt] d3d12: missing %s in graphics PSO %s (RTs %u, RT0 %d, DSV %d)\n",
-                                     stage.name, pipeline_key(desc).c_str(), desc.NumRenderTargets,
-                                     int(desc.RTVFormats[0]), int(desc.DSVFormat));
-                    return stub_or(E_INVALIDARG, "graphics");
-                }
-            } else if (leonida::fspx_bare_program(raw_bytes)) {
-                // Slot 57 (DeserializeGraphicsPipelineStateX): bare RDNA2 program indexed by fspx_code_sha256 in
-                // <shaders>/fspx_gfx/index.json.
-                const std::string hash = leonida::sha256_hex(raw_bytes);
-                stage.entry = pick_entry(library->fspx_candidates(stage.name, hash), [&](const leonida::ShaderEntry& e) {
-                    return !vertex || layout_feeds(e, desc.InputLayout);
-                });
-                if (!stage.entry)
-                    stage.entry = pick_entry(library->fspx_candidates(stage.name, hash),
-                                             [](const leonida::ShaderEntry&) { return true; });
-                if (!stage.entry) {
-                    std::fprintf(stderr, "[rt] d3d12: no translated %s for FSPX code sha256 %s (%zu B)\n",
-                                 stage.name, hash.c_str(), raw_bytes.size());
-                    return stub_or(E_INVALIDARG, "graphics");
-                }
+            // Precompile (item 3): the entry is already known and there is no bytecode to resolve
+            // from; the rest of the loop (bindings, words, rewrites) is shared. A resolved slot
+            // with no entry is an absent stage, like a missing bytecode.
+            const std::size_t slot = std::size_t(&stage - stages);
+            if (resolved && resolved->entries[slot]) {
+                stage.entry = resolved->entries[slot];
             } else {
-                log_once("shader bytecode holds no FSSM or FSPX program; bytes", int(stage.code.BytecodeLength));
-                return E_INVALIDARG;
+                if (!stage.code.pShaderBytecode || !stage.code.BytecodeLength) continue;  // no PS: depth only
+                const std::span<const std::uint8_t> raw_bytes{
+                    static_cast<const std::uint8_t*>(stage.code.pShaderBytecode), stage.code.BytecodeLength};
+                stage.fssm = leonida::fssm_program(raw_bytes);
+                const bool vertex = stage.bit == VK_SHADER_STAGE_VERTEX_BIT;
+                if (!stage.fssm.empty()) {
+                    const std::string hash = leonida::sha256_hex(stage.fssm);
+                    // Containers with the same program can differ in their input signature or bindings: a VS must have its
+                    // inputs fed by this input layout (else the layout check below reports it).
+                    stage.entry = pick_entry(library->candidates(stage.name, hash), [&](const leonida::ShaderEntry& e) {
+                        return !vertex || layout_feeds(e, desc.InputLayout);
+                    });
+                    if (!stage.entry) {
+                        std::fprintf(stderr, "[rt] d3d12: no translated %s for FSSM sha256 %s\n", stage.name, hash.c_str());
+                        if (d3d12_trace::enabled())
+                            std::fprintf(stderr, "[rt] d3d12: missing %s in graphics PSO %s (RTs %u, RT0 %d, DSV %d)\n",
+                                         stage.name, pipeline_key(desc).c_str(), desc.NumRenderTargets,
+                                         int(desc.RTVFormats[0]), int(desc.DSVFormat));
+                        return stub_or(E_INVALIDARG, "graphics");
+                    }
+                } else if (leonida::fspx_bare_program(raw_bytes)) {
+                    // Slot 57 (DeserializeGraphicsPipelineStateX): bare RDNA2 program indexed by fspx_code_sha256 in
+                    // <shaders>/fspx_gfx/index.json.
+                    const std::string hash = leonida::sha256_hex(raw_bytes);
+                    stage.entry = pick_entry(library->fspx_candidates(stage.name, hash), [&](const leonida::ShaderEntry& e) {
+                        return !vertex || layout_feeds(e, desc.InputLayout);
+                    });
+                    if (!stage.entry)
+                        stage.entry = pick_entry(library->fspx_candidates(stage.name, hash),
+                                                 [](const leonida::ShaderEntry&) { return true; });
+                    if (!stage.entry) {
+                        std::fprintf(stderr, "[rt] d3d12: no translated %s for FSPX code sha256 %s (%zu B)\n",
+                                     stage.name, hash.c_str(), raw_bytes.size());
+                        return stub_or(E_INVALIDARG, "graphics");
+                    }
+                } else {
+                    log_once("shader bytecode holds no FSSM or FSPX program; bytes", int(stage.code.BytecodeLength));
+                    return E_INVALIDARG;
+                }
             }
+            // The resolved entry is what the manifest records, for every pipeline (not only precompile).
+            stage_entries_[slot] = stage.entry;
             if (stage.entry->binding_count) {
                 if (!device_.bindless) {
                     std::fprintf(stderr, "[rt] d3d12: %s uses set-0 bindings; the device has no bindless set 0\n",
@@ -12398,16 +12466,20 @@ public:
         if (!lazy_) {
             VkResult compile_status = VK_SUCCESS;
             const bool cache_only = device_.info.cold_graphics_compile;
+            // The eager-build time is what the manifest records (item 3): a lazy pipeline is built
+            // at its first draw, so its compile_us stays 0 here.
+            const auto build_start = compile_us();
             graphics_.pipeline = build(0, "graphics-create",
                                        cache_only ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0,
                                        &compile_status);
+            compile_us_ = compile_us() - build_start;
             // A cache-only create that the driver would have to compile stays null: the first draw builds it.
             if (!graphics_.pipeline && !(cache_only && compile_status == VK_PIPELINE_COMPILE_REQUIRED)) return E_FAIL;
         }  // lazy: graphics_.pipeline stays null and the first draw builds it as variant 0
         graphics_.async_build = async_graphics_compile();
         graphics_.variant = [this](std::uint32_t unbound) {
             return replay_pipeline("draw", [&] {
-                return graphics_.async_build ? queue_build(false, unbound) : variant(unbound, "draw");
+                return graphics_.async_build ? queue_build(false, unbound, module_bytes_) : variant(unbound, "draw");
             });
         };
         graphics_.built = [this](std::uint32_t unbound) {
@@ -12422,8 +12494,18 @@ public:
         graphics_.large = spirv_bytes >= leonida::PipelineCompiles::large_spirv_bytes &&
                           big_compiles() != BigCompiles::unlimited;
         graphics_.estimate = leonida::large_module_estimate(spirv_bytes);
+        // The async-min-bytes decision (item 2) reads the library stages' SPIR-V size. The generated stages
+        // (rect-list geometry, depth-only fragment) are not in it: they are small generated shaders and the
+        // decision is a heuristic on library-stage bytes.
+        module_bytes_ = spirv_bytes;
+        // The D24 fragment patch is final by here (the patch loop above is its last word): whether one
+        // was applied is what the manifest records (item 3).
+        depth24_fragment_ = depth24_fragment;
 
-        if (code_stage) {
+        // A resolved precompile has no FSSM blob to copy (there was no bytecode): the arena code
+        // base is empty and the PSO must not be used for draws. In the runtime path code_stage
+        // always carries a non-empty FSSM, so this guard is a no-op there.
+        if (code_stage && !code_stage->fssm.empty()) {
             VkDeviceSize offset = 0;
             if (!device_.arena_allocate(code_stage->fssm.size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
             std::memcpy(device_.arena.mapped + offset, code_stage->fssm.data(), code_stage->fssm.size());
@@ -12550,6 +12632,7 @@ public:
         if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &pipeline_.layout) != VK_SUCCESS) return E_FAIL;
         compute_entry_ = entry;
         stage_bytes_ = spirv_bytes;
+        module_bytes_ = spirv_bytes;  // the async-min-bytes decision (item 2) reads this, as the graphics create does
         pipeline_.estimate = leonida::large_module_estimate(spirv_bytes);
         // The title creates hundreds of compute pipelines from job threads during startup and one of its init tasks
         // waits for all of them; some modules (wave64-emulated ray-tracing resolves, 4 MiB of SPIR-V) take the driver
@@ -12577,7 +12660,8 @@ public:
             pipeline_.build = [](void* self) {
                 auto* pso = static_cast<PipelineState*>(self);
                 return replay_pipeline("dispatch", [&] {
-                    return pso->pipeline_.async_build ? pso->queue_build(true, 0) : pso->build_compute("dispatch");
+                    return pso->pipeline_.async_build ? pso->queue_build(true, 0, pso->module_bytes_)
+                                                      : pso->build_compute("dispatch");
                 });
             };
             pipeline_.build_context = this;
@@ -12718,19 +12802,45 @@ private:
         if (!queued) device_.next_checkpoint.store(now + 120000);  // refused after an exit stop, or out of memory
     }
 
+    // LEONIDA_ASYNC_MIN_BYTES=<n> (item 2): a draw/dispatch whose module is under n bytes builds in place on this
+    // thread instead of going to the compile worker — no skipped draw/dispatch, no worker round-trip. Default 128 KiB,
+    // the same scale as big_compute() and the compile helper's minimum: below it a driver build is fast enough that
+    // the in-place cost is smaller than the skip + round-trip. 0: every pipeline goes async, as before. A starting
+    // guess: validate against CompileTrace timings before tuning. (The boundary differs from big_compute()'s `>`
+    // by one byte at exactly 128 KiB; immaterial for a heuristic.)
+    static std::size_t async_min_bytes() {
+        static const std::size_t limit = [] {
+            char text[32]{};
+            const DWORD n = GetEnvironmentVariableA("LEONIDA_ASYNC_MIN_BYTES", text, sizeof(text));
+            return (n > 0 && n < sizeof(text)) ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10))
+                                               : std::size_t{128} << 10;
+        }();
+        return limit;
+    }
+
     // Asynchronous builds (LEONIDA_ASYNC_PIPELINES=1): replay asks here at prepare, with the resource lock held. The
     // handle once built; otherwise a compile-worker job is queued (once) and null answered, so the draw or dispatch is
-    // skipped and a later submission uses the pipeline. `warm_bytes`: a warm-up, queued by module size. `count_skip`:
-    // false for a request made at record time (request_early), which skips nothing.
-    VkPipeline queue_build(bool compute, std::uint32_t unbound, std::size_t warm_bytes = 0, bool count_skip = true) {
+    // skipped and a later submission uses the pipeline. `module_bytes`: this pipeline's SPIR-V size (0: unknown — an
+    // eager request, which stays async). `warm`: a warm-up, queued by module size. `count_skip`: false for a request
+    // made at record time (request_early), which skips nothing. The size and the warm-up flag are separate parameters:
+    // passing a draw/dispatch size through the old warm_bytes would have misclassified it as a warm-up.
+    VkPipeline queue_build(bool compute, std::uint32_t unbound, std::size_t module_bytes = 0, bool warm = false,
+                           bool count_skip = true) {
         static std::mutex publication;  // ready handles only; no compiler call holds this lock
-        const bool warm = warm_bytes != 0;
         // After an exit stop (stop_pipeline_compiles) nothing is queued: a warm-up or an early request is skipped,
         // and a draw or dispatch builds in place, as without LEONIDA_ASYNC_PIPELINES, rather than waiting for a build
         // that never comes.
         if (PipelineCompiler::instance().closed()) {
             if (warm || !count_skip) return VK_NULL_HANDLE;
             return compute ? build_compute("dispatch") : variant(unbound, "draw");
+        }
+        // A small module builds in place (item 2): variant_now() never waits on the variants lock — null when
+        // another thread is compiling a variant, in which case the async queue below still builds it. Compute has no
+        // try-lock build, so build_compute() waits on the variants lock as the non-async path already does; a null
+        // (failed build) also falls through to the async queue, which answers null once and is not retried.
+        if (!warm && module_bytes != 0 && module_bytes < async_min_bytes()) {
+            VkPipeline built = compute ? build_compute("dispatch") : variant_now(unbound, "draw");
+            if (built) return built;
         }
         std::lock_guard lock(publication);
         if (!warm) {
@@ -12741,10 +12851,10 @@ private:
         }
         bool queued = false;
         try {
-            queued = PipelineCompiler::instance().submit(compile_owner(), &device_, warm_bytes,
-                                                         [this, compute, warm, unbound, warm_bytes] {
+            queued = PipelineCompiler::instance().submit(compile_owner(), &device_, warm ? module_bytes : 0,
+                                                         [this, compute, warm, unbound, module_bytes] {
                 // A big warm-up while the title submits is left to the pipeline's first use (warmup_waits_for_quiet).
-                if (warm && warmup_waits_for_quiet(warm_bytes)) return;
+                if (warm && warmup_waits_for_quiet(module_bytes)) return;
                 VkPipeline built{};
                 try {
                     built = compute ? build_compute(warm ? "warmup" : "dispatch-worker",
@@ -12800,7 +12910,9 @@ public:
             return;  // an eager pipeline has no build
         }
         if (early_.exchange(unbound + 1, std::memory_order_relaxed) == unbound + 1) return;
-        queue_build(!is_graphics_, unbound, 0, false);
+        // An eager request stays async: the size is deliberately 0, so the min-bytes rule does not build it in place
+        // at record time (a record thread must not stall on a compile, however small).
+        queue_build(!is_graphics_, unbound, 0, false, false);
     }
 
 private:
@@ -12840,7 +12952,7 @@ private:
             wchar_t v[2]{};
             return !(GetEnvironmentVariableW(L"LEONIDA_COMPUTE_WARMUP", v, 2) == 1 && v[0] == L'0');
         }();
-        if (on && bytes && bytes <= max_bytes) pso->queue_build(true, 0, bytes);
+        if (on && bytes && bytes <= max_bytes) pso->queue_build(true, 0, bytes, true);
     }
 
     // What a graphics pipeline is made from, so variants can be built at draw time.
@@ -13047,12 +13159,150 @@ private:
         const leonida::dev_status::Build dev_build(r.mesh ? "mesh pipeline" : "graphics pipeline");
         const leonida::pipeline_profile::DriverCall profile(r.mesh ? "ms" : "vs", lazy_ ? "lazy" : "eager",
                                                          program, fragment, unbound);
-        const auto result = device_.create_pipeline(flags, [&](VkPipelineCache with, VkPipelineCreateFlags f) {
-            info.flags = f;
+        // (item 3) The per-pipeline journal, as for compute (src/pipeline_cache_journal.h): the
+        // pipeline is created against its own cache, made from its journal file when one exists and
+        // written back after a compile, so a boot killed or crashed later keeps it. The key is the
+        // full VkGraphicsPipelineCreateInfo (stage identities + generated flags + layout + render-pass
+        // shape + all fixed state), hashed field by field so no padding leaks in. A journal miss
+        // costs a compile, never a wrong pipeline: the driver keys the cache blob by the same create
+        // info, so a stale or colliding file is just a miss. The stage words are not hashed: they
+        // are a pure function of the entries + the rewrite flags below. The journal calls run in the
+        // same context as the existing create (the compile gate the callers hold): no DriverTurn is
+        // taken here, unlike compute's build, which takes one because the warm-up worker makes
+        // back-to-back creates that raced a submit (see its comment at the compute create).
+        const auto journal_dir = leonida::pipeline_journal_dir();
+        JournalCache journal(device_, device_.context->submit_mutex(), trigger, program);
+        std::filesystem::path journal_path;
+        if (!journal_dir.empty()) {
+            leonida::pipeline_journal::Hasher key;
+            key.text("gr");
+            key.value(unbound);
+            key.value(static_cast<std::uint32_t>(r.mesh));
+            for (std::size_t i = 0; i < 3; ++i) {
+                const leonida::ShaderEntry* entry = stage_entries_[i];
+                key.text(entry ? entry->name : "");
+                key.text(entry ? (!entry->fssm_sha256.empty() ? entry->fssm_sha256 : entry->fspx_code_sha256) : "");
+                key.value(static_cast<std::uint32_t>(recipe_.required_sizes[i].requiredSubgroupSize));
+            }
+            key.value(static_cast<std::uint32_t>(rectangle_capable_));
+            key.value(static_cast<std::uint32_t>(depth24_fragment_));
+            key.value(depth24_bias_.constant);
+            key.value(depth24_bias_.slope);
+            key.value(depth24_bias_.clamp);
+            key.value(depth24_bias_.levels);
+            key.value(static_cast<std::uint32_t>(f16_linked_));
+            key.value(rgba4_mask_);
+            key.value(static_cast<std::uint32_t>(dual_source_));
+            key.value(graphics_.push_stages);
+            key.value(static_cast<std::uint32_t>(graphics_.bindless_set != VK_NULL_HANDLE));
+            if (device_.bindless)
+                hash_bindless_layout(key, device_.bindless->features());
+            key.value(sizeof(leonida::ShaderUserData));
+            for (VkFormat format : colors) key.value(static_cast<std::uint32_t>(format));
+            key.value(static_cast<std::uint32_t>(rendering.depthAttachmentFormat));
+            key.value(static_cast<std::uint32_t>(rendering.stencilAttachmentFormat));
+            for (const VkVertexInputBindingDescription& b : r.bindings) {
+                key.value(b.binding);
+                key.value(b.stride);
+                key.value(static_cast<std::uint32_t>(b.inputRate));
+            }
+            for (const VkVertexInputAttributeDescription& a : r.attributes) {
+                key.value(a.location);
+                key.value(a.binding);
+                key.value(static_cast<std::uint32_t>(a.format));
+                key.value(a.offset);
+            }
+            for (const VkVertexInputBindingDivisorDescriptionEXT& d : r.divisors) {
+                key.value(d.binding);
+                key.value(d.divisor);
+            }
+            key.value(static_cast<std::uint32_t>(r.assembly.topology));
+            key.value(static_cast<std::uint32_t>(r.assembly.primitiveRestartEnable));
+            key.value(viewport.viewportCount);
+            key.value(viewport.scissorCount);
+            key.value(static_cast<std::uint32_t>(raster.depthClampEnable));
+            key.value(static_cast<std::uint32_t>(raster.rasterizerDiscardEnable));
+            key.value(static_cast<std::uint32_t>(raster.polygonMode));
+            key.value(static_cast<std::uint32_t>(raster.cullMode));
+            key.value(static_cast<std::uint32_t>(raster.frontFace));
+            key.value(static_cast<std::uint32_t>(raster.depthBiasEnable));
+            key.value(raster.depthBiasConstantFactor);
+            key.value(raster.depthBiasClamp);
+            key.value(raster.depthBiasSlopeFactor);
+            key.value(raster.lineWidth);
+            key.value(static_cast<std::uint32_t>(r.conservative));
+            key.value(static_cast<std::uint32_t>(multisample.rasterizationSamples));
+            key.value(static_cast<std::uint32_t>(multisample.sampleShadingEnable));
+            key.value(multisample.minSampleShading);
+            key.value(r.sample_mask);
+            key.value(static_cast<std::uint32_t>(multisample.alphaToCoverageEnable));
+            key.value(static_cast<std::uint32_t>(multisample.alphaToOneEnable));
+            key.value(static_cast<std::uint32_t>(r.depth.depthTestEnable));
+            key.value(static_cast<std::uint32_t>(r.depth.depthWriteEnable));
+            key.value(static_cast<std::uint32_t>(r.depth.depthCompareOp));
+            key.value(static_cast<std::uint32_t>(r.depth.depthBoundsTestEnable));
+            key.value(static_cast<std::uint32_t>(r.depth.stencilTestEnable));
+            const auto face = [](const VkStencilOpState& f, leonida::pipeline_journal::Hasher& k) {
+                k.value(static_cast<std::uint32_t>(f.failOp));
+                k.value(static_cast<std::uint32_t>(f.passOp));
+                k.value(static_cast<std::uint32_t>(f.depthFailOp));
+                k.value(static_cast<std::uint32_t>(f.compareOp));
+                k.value(f.compareMask);
+                k.value(f.writeMask);
+                k.value(f.reference);
+            };
+            face(r.depth.front, key);
+            face(r.depth.back, key);
+            key.value(r.depth.minDepthBounds);
+            key.value(r.depth.maxDepthBounds);
+            key.value(static_cast<std::uint32_t>(r.blend.logicOpEnable));
+            key.value(static_cast<std::uint32_t>(r.blend.logicOp));
+            for (const VkPipelineColorBlendAttachmentState& a : r.blends) {
+                key.value(static_cast<std::uint32_t>(a.blendEnable));
+                key.value(static_cast<std::uint32_t>(a.srcColorBlendFactor));
+                key.value(static_cast<std::uint32_t>(a.dstColorBlendFactor));
+                key.value(static_cast<std::uint32_t>(a.colorBlendOp));
+                key.value(static_cast<std::uint32_t>(a.srcAlphaBlendFactor));
+                key.value(static_cast<std::uint32_t>(a.dstAlphaBlendFactor));
+                key.value(static_cast<std::uint32_t>(a.alphaBlendOp));
+                key.value(a.colorWriteMask);
+            }
+            for (std::uint32_t i = 0; i < dyn_count; ++i) key.value(static_cast<std::uint32_t>(dyn_list[i]));
+            key.value(info.flags);
+            if (device_.info.device_diagnostics_config) {
+                key.value(std::uint32_t(1));
+                key.value(std::uint32_t(leonida::aftermath::extra_config_flags()));
+            }
+            journal_path = leonida::pipeline_journal::entry_path(journal_dir, "gr", key.digest());
+            journal.load(journal_path);
+        }
+        const auto driver_start = std::chrono::steady_clock::now();
+        VkResult result = VK_SUCCESS;
+        if (journal.has_file_data()) {
+            // The journal file is the cache: create against it directly, not the shared corpus.
+            journal.create();
+            info.flags = flags | fast_pipeline_flags(false);
             pipeline = VK_NULL_HANDLE;
-            return device_.context->vk.vkCreateGraphicsPipelines(device_.info.device, with, 1, &info, nullptr, &pipeline);
-        });
+            result = device_.context->vk.vkCreateGraphicsPipelines(device_.info.device, journal.cache, 1, &info,
+                                                                   nullptr, &pipeline);
+        } else {
+            result = device_.create_pipeline(flags, [&](VkPipelineCache with, VkPipelineCreateFlags f) {
+                info.flags = f;
+                pipeline = VK_NULL_HANDLE;
+                return device_.context->vk.vkCreateGraphicsPipelines(device_.info.device, with, 1, &info, nullptr,
+                                                                     &pipeline);
+            });
+        }
+        const auto driver_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - driver_start)
+                .count());
         if (status) *status = result;
+        if (!journal_path.empty()) {
+            // should_write declines on a journal-file hit (no redundant write) and accepts an
+            // unseeded pipeline (a shared-corpus hit still seeds the journal for the next boot).
+            journal.finish(result == VK_SUCCESS && pipeline != VK_NULL_HANDLE, trace.hit(), driver_ms);
+            journal.publish();
+        }
         profile.finish(int(result));
         trace.end(trigger, profile_shaders_.c_str(), unbound, bytes, result);
         if (result != VK_SUCCESS) {
@@ -13208,6 +13458,13 @@ private:
     std::atomic<std::uint32_t> early_{0};             // request_early: the last mask asked for, plus one
     std::string profile_shaders_;  // populated only with compile tracing enabled
     std::size_t stage_bytes_ = 0;
+    std::size_t module_bytes_ = 0;  // total SPIR-V bytes of this pipeline's modules (item 2: async-min-bytes size)
+    // What the manifest records for a graphics pipeline (item 3): the resolved stage entries in
+    // stage-table slot order (VS or MS, GS, PS), whether a D24 fragment patch was applied, and the
+    // eager-build time (0 when lazy: built at its first draw).
+    const leonida::ShaderEntry* stage_entries_[3] = {};
+    bool depth24_fragment_ = false;
+    std::uint64_t compile_us_ = 0;
     std::mutex variants_mutex_;
     std::map<std::uint32_t, VkPipeline> variants_;
     VkShaderModule module_ = VK_NULL_HANDLE;
@@ -16170,6 +16427,20 @@ private:
         }();
         return on;
     }
+    // (B2) Staging queue-depth admission: the pending-fill queue is unbounded and
+    // run129 flooded it (15,431 queued). Cap it; excess textures stay stale and are
+    // re-enqueued by a later refresh pass (the existing deferred mechanism), so
+    // nothing is lost, only delayed. 1024 is the tree's own backlog scale
+    // (title_last_pass_deferred_ >= 1024 triggers catch-up in refresh_title_textures).
+    static std::size_t title_fill_queue_max() {
+        static const std::size_t max = [] {
+            const char* v = std::getenv("LEONIDA_TITLE_FILL_QUEUE_MAX");
+            if (!v || !*v) return std::size_t{1024};
+            const long parsed = std::strtol(v, nullptr, 10);
+            return parsed > 0 ? std::size_t(parsed) : std::size_t{1024};
+        }();
+        return max;
+    }
     struct TitleFiller {
         std::mutex mutex;
         std::condition_variable wake;
@@ -16177,7 +16448,7 @@ private:
         std::unordered_set<std::uint64_t> queued;
         bool stop = false, refresh = false;
         std::thread thread;
-        std::uint64_t filled = 0, skipped = 0;
+        std::uint64_t filled = 0, skipped = 0, refused = 0;  // (B2) enqueues refused by the depth cap
         std::vector<std::uint8_t> tiled;      // the worker's own snapshot of a texture's bytes (fill_unlocked)
         std::vector<std::uint64_t> columns;   // its detiling scratch
         ~TitleFiller() {
@@ -16237,6 +16508,20 @@ private:
         {
             std::lock_guard lock(title_filler_->mutex);
             if (!title_filler_->queued.insert(address).second) return;
+            if (title_filler_->queue.size() >= title_fill_queue_max()) {
+                // (B2) Refuse: the texture stays stale and a later refresh pass
+                // re-enqueues it, so nothing is lost. Loud, throttled, so a
+                // saturated worker is visible instead of a silent queue flood.
+                title_filler_->queued.erase(address);
+                if (++title_filler_->refused == 1 ||
+                    (title_filler_->refused & (title_filler_->refused - 1)) == 0)
+                    std::fprintf(stderr, "[rt] d3d12: title texture fill queue full (%zu queued, cap %zu): "
+                                         "not queueing 0x%llx (%llu refused so far); it stays stale for a later pass\n",
+                                 title_filler_->queue.size(), title_fill_queue_max(),
+                                 static_cast<unsigned long long>(address),
+                                 static_cast<unsigned long long>(title_filler_->refused));
+                return;
+            }
             title_filler_->queue.push_back(address);
         }
         title_filler_->wake.notify_one();
@@ -16303,18 +16588,21 @@ private:
                 r->Release();
             }
             std::size_t left = 0;
+            std::uint64_t refused = 0;
             {
                 std::lock_guard lock(f.mutex);
                 (filled ? f.filled : f.skipped) += 1;
                 left = f.queue.size();
+                refused = f.refused;
             }
             if (const auto now = clock::now(); now - since >= std::chrono::seconds(10)) {
-                std::fprintf(stderr, "[rt] d3d12: title texture fill worker: %llu filled, %llu skipped in %.0f s, %zu "
-                                     "queued\n",
+                std::fprintf(stderr, "[rt] d3d12: title texture fill worker: %llu filled, %llu skipped, %llu refused "
+                                     "by the queue cap in %.0f s, %zu queued\n",
                              static_cast<unsigned long long>(f.filled), static_cast<unsigned long long>(f.skipped),
+                             static_cast<unsigned long long>(refused),
                              std::chrono::duration<double>(now - since).count(), left);
                 std::lock_guard lock(f.mutex);
-                f.filled = f.skipped = 0;
+                f.filled = f.skipped = f.refused = 0;
                 since = now;
             }
         }
@@ -16803,19 +17091,27 @@ private:
         if (!t.owned || t.mapped || t.gpu_written || !t.fills || t.unbound_bytes || t.handed_off)
             return;
         static std::atomic<std::uint64_t> c_span{0}, c_overlap{0}, c_noprov{0}, c_notpriv{0}, c_freefail{0}, c_ok{0},
-            c_last_ms{0};
+            c_fence_dirty{0}, c_fence_refused{0}, c_fence_nowatch{0}, c_fence_partial{0}, c_last_ms{0};
         const auto note = [&](std::atomic<std::uint64_t>& ctr) {
             ctr.fetch_add(1, std::memory_order_relaxed);
             const std::uint64_t now = steady_now_ms();
             std::uint64_t prev = c_last_ms.load(std::memory_order_relaxed);
             if (now >= prev + 30000 && c_last_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
                 std::fprintf(stderr,
-                             "[sotm] handoff stats: ok=%llu span_lt64k=%llu overlap=%llu no_prov=%llu not_private=%llu free_fail=%llu\n",
+                             "[sotm] handoff stats: ok=%llu span_lt64k=%llu overlap=%llu no_prov=%llu not_private=%llu free_fail=%llu fence_dirty=%llu fence_refused=%llu fence_nowatch=%llu fence_partial=%llu\n",
                              static_cast<unsigned long long>(c_ok.load()), static_cast<unsigned long long>(c_span.load()),
                              static_cast<unsigned long long>(c_overlap.load()), static_cast<unsigned long long>(c_noprov.load()),
-                             static_cast<unsigned long long>(c_notpriv.load()), static_cast<unsigned long long>(c_freefail.load()));
+                             static_cast<unsigned long long>(c_notpriv.load()), static_cast<unsigned long long>(c_freefail.load()),
+                             static_cast<unsigned long long>(c_fence_dirty.load()),
+                             static_cast<unsigned long long>(c_fence_refused.load()),
+                             static_cast<unsigned long long>(c_fence_nowatch.load()),
+                             static_cast<unsigned long long>(c_fence_partial.load()));
             }
         };
+        // (item 10) The asking number just after the upload that called this handoff: the fence below takes
+        // writes after this number as writes the GPU copy does not hold. Captured here, not at the fence, so
+        // a title write during the VirtualQuery walk or the wait_pending GPU wait below is still caught.
+        const std::uint64_t fence_since = leonida::title_write_watch::asked();
         const std::uintptr_t begin = static_cast<std::uintptr_t>(t.cpu);
         const std::uintptr_t end = begin + static_cast<std::uintptr_t>(t.layout.layout.size);
         const std::uintptr_t aligned_begin =
@@ -16849,6 +17145,43 @@ private:
         // the time the fill returns. The wait is after the cheap checks above, so it only stalls a handoff
         // that is about to decommit.
         if (t.resource && t.resource->staged_title()) state_.title_upload.wait_pending(state_);
+        // (item 10) Fence the decommit against a title write after the upload. BothClean is a stale snapshot:
+        // a title store into a committed page never faults and takes no lock, so can_decommit above can still
+        // return true after the title rewrote bytes the GPU copy does not hold, and VirtualFree below would
+        // destroy the only copy of them. The fence asks the write-watch journal and the kernel for writes
+        // after fence_since (title_write_watch::fence): a dirty or refused range is marked BothDirty — the
+        // GPU copy is stale, so the next fill re-uploads it and only then is the handoff reconsidered — and
+        // the decommit is skipped this pass. A range with no write-watched coverage (write watching off, or
+        // a reservation the title asked to be write-watched itself) cannot be fenced and proceeds as before,
+        // counted (fence_nowatch / fence_partial); that is the old behaviour for the unobserved part, not a
+        // new guarantee. What this does NOT close: the ask -> VirtualFree window (microseconds — a store
+        // landing there still loses its bytes silently, with no fault and no log), and the title's own
+        // TitleVirtualFree, which decommits with no SOTM gate at all and cannot be gated without breaking
+        // the title's allocator (it expects the pages gone). The complete fix needs the title's write path
+        // coordinated, which this tree does not have; the fence narrows a wide-open race to microseconds.
+        {
+            std::vector<std::pair<std::uintptr_t, std::uintptr_t>> fence_runs;
+            leonida::title_write_watch::for_each_in(aligned_begin, aligned_end,
+                                                    [&](std::uintptr_t from, std::uintptr_t to) {
+                                                        fence_runs.emplace_back(from, to);
+                                                    });
+            std::size_t fence_covered = 0;
+            for (const auto& [from, to] : fence_runs) fence_covered += to - from;
+            if (fence_runs.empty()) {
+                note(c_fence_nowatch);
+            } else {
+                if (fence_covered < aligned_end - aligned_begin) note(c_fence_partial);
+                bool fence_dirty = false, fence_refused = false;
+                leonida::title_write_watch::fence(fence_runs, fence_since, fence_dirty, fence_refused);
+                if (fence_dirty || fence_refused) {
+                    note(fence_refused ? c_fence_refused : c_fence_dirty);
+                    // mark_cpu_write takes a BYTE COUNT, not an end address (review F1:
+                    // passing aligned_end here walked the whole title VA range as a size).
+                    leonida::sotm::page_table().mark_cpu_write(aligned_begin, aligned_end - aligned_begin);
+                    return;
+                }
+            }
+        }
         leonida::sotm::page_table().mark_device_only(aligned_begin, aligned_end);
         const std::size_t decommit_bytes = aligned_end - aligned_begin;
         if (VirtualFree(reinterpret_cast<void*>(aligned_begin), decommit_bytes, MEM_DECOMMIT)) {
@@ -18094,37 +18427,79 @@ public:
             return hr;
         }
         if (leonida::offline::PipelineManifestRecorder::instance().is_enabled()) {
-            std::vector<std::string> stage_hashes;
-            if (desc->VS.pShaderBytecode && desc->VS.BytecodeLength)
-                stage_hashes.push_back(leonida::sha256_hex({static_cast<const uint8_t*>(desc->VS.pShaderBytecode), desc->VS.BytecodeLength}));
-            if (desc->PS.pShaderBytecode && desc->PS.BytecodeLength)
-                stage_hashes.push_back(leonida::sha256_hex({static_cast<const uint8_t*>(desc->PS.pShaderBytecode), desc->PS.BytecodeLength}));
-            if (desc->GS.pShaderBytecode && desc->GS.BytecodeLength)
-                stage_hashes.push_back(leonida::sha256_hex({static_cast<const uint8_t*>(desc->GS.pShaderBytecode), desc->GS.BytecodeLength}));
-
-            std::vector<uint32_t> rtvs;
-            for (UINT i = 0; i < desc->NumRenderTargets; ++i) {
-                rtvs.push_back(static_cast<uint32_t>(desc->RTVFormats[i]));
-            }
-            uint32_t blend_mask = 0;
-            for (UINT i = 0; i < desc->NumRenderTargets; ++i) {
+            // v2 (item 3): the full recipe — every desc field create_graphics consumes, plus the
+            // PipelineState's resolved stage identities. The stage hashes are the FSSM/FSPX lookup
+            // hashes (from the accessor), not the raw-DXBC hashes v1 wrote.
+            leonida::offline::RecordedPipeline record;
+            record.key = key_str;
+            for (UINT i = 0; i < desc->NumRenderTargets; ++i)
+                record.rtv_formats.push_back(static_cast<uint32_t>(desc->RTVFormats[i]));
+            record.dsv_format = static_cast<uint32_t>(desc->DSVFormat);
+            record.sample_count = desc->SampleDesc.Count;
+            record.sample_quality = desc->SampleDesc.Quality;
+            record.topology = static_cast<uint32_t>(desc->PrimitiveTopologyType);
+            for (UINT i = 0; i < desc->NumRenderTargets; ++i)
                 if (desc->BlendState.RenderTarget[desc->BlendState.IndependentBlendEnable ? i : 0].BlendEnable)
-                    blend_mask |= (1u << i);
+                    record.blend_mask |= (1u << i);
+            record.depth_enable = desc->DepthStencilState.DepthEnable != 0;
+            record.depth_write = desc->DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+            record.depth_func = static_cast<uint32_t>(desc->DepthStencilState.DepthFunc);
+            record.cull_mode = static_cast<uint32_t>(desc->RasterizerState.CullMode);
+            for (UINT i = 0; i < desc->InputLayout.NumElements; ++i) {
+                const D3D12_INPUT_ELEMENT_DESC& e = desc->InputLayout.pInputElementDescs[i];
+                leonida::offline::InputElement element;
+                element.semantic = e.SemanticName ? e.SemanticName : "";
+                element.index = e.SemanticIndex;
+                element.format = static_cast<uint32_t>(e.Format);
+                element.slot = e.InputSlot;
+                element.offset = e.AlignedByteOffset;
+                element.slot_class = static_cast<uint32_t>(e.InputSlotClass);
+                element.step_rate = e.InstanceDataStepRate;
+                record.input_elements.push_back(std::move(element));
             }
-            leonida::offline::PipelineManifestRecorder::instance().record_graphics(
-                key_str,
-                stage_hashes,
-                rtvs,
-                static_cast<uint32_t>(desc->DSVFormat),
-                desc->SampleDesc.Count,
-                static_cast<uint32_t>(desc->PrimitiveTopologyType),
-                blend_mask,
-                desc->DepthStencilState.DepthEnable != 0,
-                desc->DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
-                static_cast<uint32_t>(desc->DepthStencilState.DepthFunc),
-                static_cast<uint32_t>(desc->RasterizerState.CullMode),
-                0
-            );
+            record.fill_mode = static_cast<uint32_t>(desc->RasterizerState.FillMode);
+            record.front_counter_clockwise = desc->RasterizerState.FrontCounterClockwise != 0;
+            record.depth_bias = static_cast<float>(desc->RasterizerState.DepthBias);
+            record.depth_bias_clamp = desc->RasterizerState.DepthBiasClamp;
+            record.slope_scaled_depth_bias = desc->RasterizerState.SlopeScaledDepthBias;
+            record.depth_clip_enable = desc->RasterizerState.DepthClipEnable != 0;
+            record.multisample_enable = desc->RasterizerState.MultisampleEnable != 0;
+            record.antialiased_line_enable = desc->RasterizerState.AntialiasedLineEnable != 0;
+            record.forced_sample_count = desc->RasterizerState.ForcedSampleCount;
+            record.conservative_raster = static_cast<uint32_t>(desc->RasterizerState.ConservativeRaster);
+            record.alpha_to_coverage = desc->BlendState.AlphaToCoverageEnable != 0;
+            record.independent_blend = desc->BlendState.IndependentBlendEnable != 0;
+            for (std::size_t i = 0; i < record.blends.size(); ++i) {
+                const D3D12_RENDER_TARGET_BLEND_DESC& b = desc->BlendState.RenderTarget[i];
+                leonida::offline::BlendRT& r = record.blends[i];
+                r.blend_enable = b.BlendEnable != 0;
+                r.logic_op_enable = b.LogicOpEnable != 0;
+                r.src_blend = static_cast<uint32_t>(b.SrcBlend);
+                r.dest_blend = static_cast<uint32_t>(b.DestBlend);
+                r.blend_op = static_cast<uint32_t>(b.BlendOp);
+                r.src_blend_alpha = static_cast<uint32_t>(b.SrcBlendAlpha);
+                r.dest_blend_alpha = static_cast<uint32_t>(b.DestBlendAlpha);
+                r.blend_op_alpha = static_cast<uint32_t>(b.BlendOpAlpha);
+                r.logic_op = static_cast<uint32_t>(b.LogicOp);
+                r.write_mask = static_cast<uint32_t>(b.RenderTargetWriteMask);
+            }
+            record.stencil_enable = desc->DepthStencilState.StencilEnable != 0;
+            record.stencil_read_mask = desc->DepthStencilState.StencilReadMask;
+            record.stencil_write_mask = desc->DepthStencilState.StencilWriteMask;
+            const auto face = [](const D3D12_DEPTH_STENCILOP_DESC& d, leonida::offline::StencilFace& f) {
+                f.fail = static_cast<uint32_t>(d.StencilFailOp);
+                f.depth_fail = static_cast<uint32_t>(d.StencilDepthFailOp);
+                f.pass = static_cast<uint32_t>(d.StencilPassOp);
+                f.func = static_cast<uint32_t>(d.StencilFunc);
+            };
+            face(desc->DepthStencilState.FrontFace, record.front);
+            face(desc->DepthStencilState.BackFace, record.back);
+            record.sample_mask = desc->SampleMask;
+            record.strip_cut = static_cast<uint32_t>(desc->IBStripCutValue);
+            record.node_mask = desc->NodeMask;
+            record.flags = static_cast<uint32_t>(desc->Flags);
+            pipeline->fill_recorded_graphics(record);
+            leonida::offline::PipelineManifestRecorder::instance().record_graphics(record);
         }
         return hand_out(pipeline, riid, out);
     }
@@ -20129,6 +20504,19 @@ public:
             opts->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
             return d3d12_trace::result(method, S_OK);
         }
+        case D3D12_FEATURE_D3D12_OPTIONS10: {
+            if (size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10)) return d3d12_trace::result(method, E_INVALIDARG);
+            auto* opts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS10*>(data);
+            *opts = {};
+            // VRS Tier 2 refinements of OPTIONS6, which already reports NOT_SUPPORTED: no
+            // VK_KHR_fragment_shading_rate, so neither the SUM combiner (selected via RSSetShadingRate,
+            // unimplemented) nor SV_ShadingRate from a mesh shader (primitiveFragmentShadingRateMeshShader
+            // forced VK_FALSE in vk_pipeline_check.cpp) can be honoured. Mesh shaders themselves are
+            // Tier 1 (OPTIONS7); this field is only about the shading-rate output, not mesh support.
+            opts->VariableRateShadingSumCombinerSupported = FALSE;
+            opts->MeshShaderPerPrimitiveShadingRateSupported = FALSE;
+            return d3d12_trace::result(method, S_OK);
+        }
         case D3D12_FEATURE_D3D12_OPTIONS11: {
             if (size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11)) return d3d12_trace::result(method, E_INVALIDARG);
             auto* opts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11*>(data);
@@ -22030,6 +22418,16 @@ bool WindowPresenter::present_splash(ID3D12Resource* image) {
 bool WindowPresenter::tear_supported() const { return presenter_->tear_supported(); }
 bool WindowPresenter::last_present_tore() const { return presenter_->last_present_tore(); }
 std::uint64_t WindowPresenter::tear_presents() const { return presenter_->tear_presents(); }
+bool WindowPresenter::no_tear() const { return presenter_->no_tear(); }
+bool WindowPresenter::maintenance1() const { return presenter_->maintenance1(); }
+bool WindowPresenter::present_wait_supported() const { return presenter_->present_wait_supported(); }
+std::uint64_t WindowPresenter::last_present_id() const { return presenter_->last_present_id(); }
+std::uint64_t WindowPresenter::present_generation() const { return presenter_->present_generation(); }
+VkPresentModeKHR WindowPresenter::present_mode() const { return presenter_->present_mode(); }
+VkResult WindowPresenter::wait_for_present(std::uint64_t generation, std::uint64_t id,
+                                           std::uint64_t timeout_ns) const {
+    return presenter_->wait_for_present(generation, id, timeout_ns);
+}
 
 HRESULT WindowPresenter::present_blank(UINT sync_interval) {
     return present_result(presenter_->present_blank(sync_interval > 0));
@@ -22132,6 +22530,17 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
             std::free(value);
         }
     }
+    // LEONIDA_PRESENT_WAIT=0 disables the present-wait thread and the present-id attachment (the pacer falls back
+    // to the CPU vblank model); anything else, including unset, leaves it on where the device supports it.
+    bool present_wait = true;
+    {
+        char* value = nullptr;
+        std::size_t length = 0;
+        if (_dupenv_s(&value, &length, "LEONIDA_PRESENT_WAIT") == 0 && value) {
+            present_wait = value[0] == '\0' || std::strcmp(value, "0") != 0;
+            std::free(value);
+        }
+    }
     auto presenter = std::make_unique<leonida::VulkanPresenter>(*d->state().context, info.get_instance_proc,
                                                                 info.instance, info.physical, info.queue,
                                                                 info.queue_family, surface,  // owns the surface
@@ -22158,7 +22567,9 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
                                                                                        &made) != VK_SUCCESS)
                                                                         return VK_NULL_HANDLE;
                                                                     return made;
-                                                                });
+                                                                },
+                                                                info.present_wait && info.present_id && present_wait,
+                                                                info.fifo_latest_ready, !tear_allowed);
     if (!presenter->ok()) {
         std::fprintf(stderr, "[rt] d3d12: cannot present to this window from the device's queue family\n");
         return nullptr;
@@ -22902,6 +23313,81 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
 #endif
     info.swapchain_maintenance1 = swapchain_m1_name != nullptr;
 
+    // Pacing on real presentation (VK_KHR_present_wait + VK_KHR_present_id): the presenter attaches a strictly
+    // increasing id to every present, and a waiter thread asks vkWaitForPresentKHR when it was shown, instead of
+    // trusting the CPU vblank model. Both extensions and both features are required: the id feature alone is
+    // useless without the wait, and the wait has no id to ask about without the id.
+    const char* present_wait_name = nullptr;
+    const char* present_id_name = nullptr;
+#ifdef VK_KHR_PRESENT_WAIT_EXTENSION_NAME
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    if (has_swapchain && instance_has_surface) {
+        const auto device_has = [&](const char* name) {
+            return std::any_of(extensions.begin(), extensions.end(),
+                               [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
+        };
+        if (device_has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) present_wait_name = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+        if (device_has(VK_KHR_PRESENT_ID_EXTENSION_NAME)) present_id_name = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        if (present_wait_name && present_id_name) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_wait_features};
+            present_wait_features.pNext = &present_id_features;
+            vkGetPhysicalDeviceFeatures2(info.physical, &query);
+            if (present_wait_features.presentWait == VK_TRUE && present_id_features.presentId == VK_TRUE) {
+                present_id_features.pNext = *v13.next();
+                present_wait_features.pNext = &present_id_features;
+                *v13.next() = &present_wait_features;
+            } else {
+                present_wait_name = nullptr;
+                present_id_name = nullptr;
+            }
+        } else {
+            present_wait_name = nullptr;
+            present_id_name = nullptr;
+        }
+    }
+#endif
+    info.present_wait = present_wait_name != nullptr;
+    info.present_id = present_id_name != nullptr;
+    // info.presentation is assigned with the push-backs below, so the condition repeats its definition here.
+    if (has_swapchain && instance_has_surface && !info.present_wait)
+        std::fprintf(stderr, "[rt] present: VK_KHR_present_wait unavailable; pacing on the CPU vblank model "
+                             "(drift uncorrected)\n");
+
+    // Tear-free pacing without 3:2 judder (VK_KHR_present_mode_fifo_latest_ready, promoted from the EXT one):
+    // a vsync swapchain may use FIFO_LATEST_READY. The mode is only chosen when the feature is enabled — a
+    // surface listing the mode is not enough (the spec requires the feature). The EXT struct is an alias of the
+    // KHR one, so the KHR struct and sType serve both names.
+    const char* fifo_latest_ready_name = nullptr;
+#ifdef VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
+    VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR fifo_latest_ready_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR};
+    if (has_swapchain && instance_has_surface) {
+        const auto device_has = [&](const char* name) {
+            return std::any_of(extensions.begin(), extensions.end(),
+                               [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
+        };
+        if (device_has(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME))
+            fifo_latest_ready_name = VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME;
+        else if (device_has(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME))
+            fifo_latest_ready_name = VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME;
+        if (fifo_latest_ready_name) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                            &fifo_latest_ready_features};
+            vkGetPhysicalDeviceFeatures2(info.physical, &query);
+            if (fifo_latest_ready_features.presentModeFifoLatestReady == VK_TRUE) {
+                fifo_latest_ready_features.pNext = *v13.next();
+                *v13.next() = &fifo_latest_ready_features;
+            } else {
+                fifo_latest_ready_name = nullptr;
+            }
+        }
+    }
+#endif
+    info.fifo_latest_ready = fifo_latest_ready_name != nullptr;
+
     // Optional: VK_EXT_custom_border_color lets samplers use custom float and integer border colours.
     const bool has_custom_border = std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
         return std::strcmp(e.extensionName, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME) == 0;
@@ -23056,6 +23542,9 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     // VK_KHR_swapchain requires VK_KHR_surface on the instance (VUID-vkCreateDevice-ppEnabledExtensionNames-01387).
     if (has_swapchain && instance_has_surface) device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (swapchain_m1_name) device_extensions.push_back(swapchain_m1_name);
+    if (present_wait_name) device_extensions.push_back(present_wait_name);
+    if (present_id_name) device_extensions.push_back(present_id_name);
+    if (fifo_latest_ready_name) device_extensions.push_back(fifo_latest_ready_name);
     if (info.mesh_shader) device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
     if (info.transform_feedback) device_extensions.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
     if (info.ray_tracing) {
@@ -23398,6 +23887,229 @@ int precompile_compute_pipelines(const PrecompileOptions& options) {
     std::fprintf(stderr, "[precompile] done: %zu compiled, %zu from a cache, %zu journaled already, %zu failed, %zu "
                          "not buildable, in %.0f s\n", compiled, hits, skipped, failed, not_buildable,
                  std::chrono::duration<double>(Clock::now() - began).count());
+    return failed ? 2 : 0;
+}
+
+// gta6rt --precompile-pipelines --graphics (item 3, d3d12_precompile.h): builds the graphics
+// pipelines a previous session recorded in the manifest, ahead of play. The manifest is the only
+// source of real graphics PSOs (the runtime has no graphics-PSO enumeration), so this only warms
+// pipelines already seen. Each record is rebuilt from its full recipe (the desc is reconstructed
+// field for field; the stages are re-resolved from the recorded lookup hashes, preferring the
+// recorded entry name, then the runtime's layout check), created through create_graphics_resolved,
+// and forced to build — the build lands in the gr- journal, so the next boot finds it there.
+// Variant 0 only: the manifest records no unbound mask, so the variants a draw needs are still
+// built at draw time. A record whose entries are gone from the library is skipped (the library
+// changed since the session), never guessed at. Serial: a resumed run is journal hits (each build
+// milliseconds), and the PSO creation path is not proven thread-safe for concurrent precompile use.
+// No journal pre-check: the gr- key is computed inside build(), and a journal hit is what the build
+// reports, so --check counts the records that cannot be built (entries gone), not the unjournaled ones.
+int precompile_graphics_pipelines(const PrecompileOptions& options) {
+    using Clock = std::chrono::steady_clock;
+    const auto began = Clock::now();
+    BuildHost host("[precompile-graphics]");
+    if (!host.open()) return 1;
+    const leonida::ShaderLibrary* library = host.library();
+
+    std::vector<leonida::offline::RecordedPipeline> records;
+    std::size_t skipped_lines = 0;
+    const std::size_t parsed = leonida::offline::read_manifest_file(
+        leonida::offline::PipelineManifestRecorder::manifest_path(), records, skipped_lines);
+    if (parsed == 0) {
+        std::fprintf(stderr, "[precompile] no graphics records in %ls (%zu lines skipped): run the game once "
+                             "with the manifest enabled first\n",
+                     leonida::offline::PipelineManifestRecorder::manifest_path().c_str(), skipped_lines);
+        return 1;
+    }
+    // Graphics records only, deduped by key, most-seen and slowest first.
+    std::vector<const leonida::offline::RecordedPipeline*> jobs;
+    {
+        std::vector<const leonida::offline::RecordedPipeline*> graphics;
+        for (const leonida::offline::RecordedPipeline& record : records)
+            if (record.type == "graphics") graphics.push_back(&record);
+        std::stable_sort(graphics.begin(), graphics.end(),
+                         [](const leonida::offline::RecordedPipeline* a, const leonida::offline::RecordedPipeline* b) {
+                             if (a->seen_count != b->seen_count) return a->seen_count > b->seen_count;
+                             return a->compile_us > b->compile_us;
+                         });
+        std::unordered_set<std::string> seen_keys;
+        for (const leonida::offline::RecordedPipeline* record : graphics) {
+            if (!seen_keys.insert(record->key).second) continue;
+            if (!options.filters.empty() &&
+                std::none_of(options.filters.begin(), options.filters.end(), [&](const std::string& part) {
+                    return std::any_of(record->stage_names.begin(), record->stage_names.end(),
+                                       [&](const std::string& name) {
+                                           return name.find(part) != std::string::npos;
+                                       });
+                }))
+                continue;
+            jobs.push_back(record);
+        }
+    }
+    if (options.limit && jobs.size() > options.limit) jobs.resize(options.limit);
+    std::fprintf(stderr, "[precompile] %zu graphics pipelines to build from the manifest (%zu records read, %zu "
+                         "lines skipped), most-seen first; journal %ls\n",
+                 jobs.size(), parsed, skipped_lines, pipeline_journal_dir().c_str());
+    if (options.dry_run) {
+        for (const leonida::offline::RecordedPipeline* record : jobs)
+            std::printf("%llu %s %s\n", static_cast<unsigned long long>(record->compile_us), record->key.c_str(),
+                        record->stage_names[0].c_str());
+        return 0;
+    }
+
+    std::size_t done = 0, built = 0, failed = 0, unresolvable = 0;
+    for (const leonida::offline::RecordedPipeline* record : jobs) {
+        ++done;
+        if (record->rtv_formats.size() > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+            ++unresolvable;
+            std::fprintf(stderr, "[precompile] %s: not built (%zu RTVs)\n", record->key.c_str(),
+                         record->rtv_formats.size());
+            continue;
+        }
+        // Reconstruct the desc field for field. The bytecode fields stay empty (the resolved path
+        // ignores them) and the root signature stays null (create_graphics never reads it: the
+        // layout is built from the stages' push-constant stages + the bindless set). The RTV tail
+        // stays DXGI_FORMAT_UNKNOWN (zero-initialised), which the validation requires.
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = nullptr;
+        for (std::size_t i = 0; i < record->rtv_formats.size(); ++i)
+            desc.RTVFormats[i] = static_cast<DXGI_FORMAT>(record->rtv_formats[i]);
+        desc.NumRenderTargets = static_cast<UINT>(record->rtv_formats.size());
+        desc.DSVFormat = static_cast<DXGI_FORMAT>(record->dsv_format);
+        desc.SampleDesc.Count = record->sample_count;
+        desc.SampleDesc.Quality = record->sample_quality;
+        desc.PrimitiveTopologyType = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(record->topology);
+        desc.SampleMask = record->sample_mask;
+        desc.IBStripCutValue = static_cast<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(record->strip_cut);
+        desc.NodeMask = record->node_mask;
+        desc.Flags = static_cast<D3D12_PIPELINE_STATE_FLAGS>(record->flags);
+        std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+        for (const leonida::offline::InputElement& e : record->input_elements) {
+            D3D12_INPUT_ELEMENT_DESC element{};
+            element.SemanticName = e.semantic.c_str();
+            element.SemanticIndex = e.index;
+            element.Format = static_cast<DXGI_FORMAT>(e.format);
+            element.InputSlot = e.slot;
+            element.AlignedByteOffset = e.offset;
+            element.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(e.slot_class);
+            element.InstanceDataStepRate = e.step_rate;
+            elements.push_back(element);
+        }
+        desc.InputLayout.NumElements = static_cast<UINT>(elements.size());
+        desc.InputLayout.pInputElementDescs = elements.empty() ? nullptr : elements.data();
+        desc.RasterizerState.FillMode = static_cast<D3D12_FILL_MODE>(record->fill_mode);
+        desc.RasterizerState.CullMode = static_cast<D3D12_CULL_MODE>(record->cull_mode);
+        desc.RasterizerState.FrontCounterClockwise = record->front_counter_clockwise;
+        desc.RasterizerState.DepthBias = static_cast<INT>(record->depth_bias);
+        desc.RasterizerState.DepthBiasClamp = record->depth_bias_clamp;
+        desc.RasterizerState.SlopeScaledDepthBias = record->slope_scaled_depth_bias;
+        desc.RasterizerState.DepthClipEnable = record->depth_clip_enable;
+        desc.RasterizerState.MultisampleEnable = record->multisample_enable;
+        desc.RasterizerState.AntialiasedLineEnable = record->antialiased_line_enable;
+        desc.RasterizerState.ForcedSampleCount = record->forced_sample_count;
+        desc.RasterizerState.ConservativeRaster = static_cast<D3D12_CONSERVATIVE_RASTERIZATION_TIER>(record->conservative_raster);
+        desc.BlendState.AlphaToCoverageEnable = record->alpha_to_coverage;
+        desc.BlendState.IndependentBlendEnable = record->independent_blend;
+        for (std::size_t i = 0; i < record->blends.size(); ++i) {
+            const leonida::offline::BlendRT& b = record->blends[i];
+            D3D12_RENDER_TARGET_BLEND_DESC& rt = desc.BlendState.RenderTarget[i];
+            rt.BlendEnable = b.blend_enable != 0;
+            rt.LogicOpEnable = b.logic_op_enable != 0;
+            rt.SrcBlend = static_cast<D3D12_BLEND>(b.src_blend);
+            rt.DestBlend = static_cast<D3D12_BLEND>(b.dest_blend);
+            rt.BlendOp = static_cast<D3D12_BLEND_OP>(b.blend_op);
+            rt.SrcBlendAlpha = static_cast<D3D12_BLEND>(b.src_blend_alpha);
+            rt.DestBlendAlpha = static_cast<D3D12_BLEND>(b.dest_blend_alpha);
+            rt.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(b.blend_op_alpha);
+            rt.LogicOp = static_cast<D3D12_LOGIC_OP>(b.logic_op);
+            rt.RenderTargetWriteMask = static_cast<UINT8>(b.write_mask);
+        }
+        desc.DepthStencilState.DepthEnable = record->depth_enable;
+        desc.DepthStencilState.DepthWriteMask =
+            record->depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(record->depth_func);
+        desc.DepthStencilState.StencilEnable = record->stencil_enable;
+        desc.DepthStencilState.StencilReadMask = static_cast<UINT8>(record->stencil_read_mask);
+        desc.DepthStencilState.StencilWriteMask = static_cast<UINT8>(record->stencil_write_mask);
+        const auto face = [](const leonida::offline::StencilFace& f, D3D12_DEPTH_STENCILOP_DESC& d) {
+            d.StencilFailOp = static_cast<D3D12_STENCIL_OP>(f.fail);
+            d.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(f.depth_fail);
+            d.StencilPassOp = static_cast<D3D12_STENCIL_OP>(f.pass);
+            d.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(f.func);
+        };
+        face(record->front, desc.DepthStencilState.FrontFace);
+        face(record->back, desc.DepthStencilState.BackFace);
+
+        // Re-resolve the stages from the recorded lookup hashes. The stage key is the slot's
+        // ("ms" for a mesh pipeline's slot 0, else "vs"/"gs"/"ps"); the recorded entry name is
+        // preferred (it disambiguates containers with the same program), then the runtime's
+        // layout check for the vertex stage, then any candidate (the FSPX fallback).
+        PipelineState::ResolvedStages resolved;
+        resolved.mesh = record->mesh;
+        bool resolvable = true;
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (i >= record->stages.size() || record->stages[i].empty()) {
+                resolved.entries[i] = nullptr;
+                continue;
+            }
+            const char* stage_key = i == 0 ? (record->mesh ? "ms" : "vs") : (i == 1 ? "gs" : "ps");
+            const std::vector<const leonida::ShaderEntry*> candidates =
+                record->stage_fspx[i] ? library->fspx_candidates(stage_key, record->stages[i])
+                                      : library->candidates(stage_key, record->stages[i]);
+            const leonida::ShaderEntry* entry = nullptr;
+            if (!record->stage_names[i].empty())
+                entry = pick_entry(candidates, [&](const leonida::ShaderEntry& e) {
+                    return e.name == record->stage_names[i];
+                });
+            if (!entry)
+                entry = pick_entry(candidates, [&](const leonida::ShaderEntry& e) {
+                    return i != 0 || record->mesh || layout_feeds(e, desc.InputLayout);
+                });
+            if (!entry && record->stage_fspx[i])
+                entry = pick_entry(candidates, [](const leonida::ShaderEntry&) { return true; });
+            if (!entry) {
+                resolvable = false;
+                std::fprintf(stderr, "[precompile] %s: not built (no translated %s for %s)\n", record->key.c_str(),
+                             stage_key, record->stages[i].c_str());
+                break;
+            }
+            resolved.entries[i] = entry;
+        }
+        if (!resolvable) {
+            ++unresolvable;
+            continue;
+        }
+        if (options.check_only) continue;  // resolution already counted the unbuildable ones above
+        auto* pipeline = new PipelineState(host.state());
+        // Precompile only: never handed to the title, destroyed after build (no attach_device /
+        // cache key: those serve the COM GetDevice query and the title's PSO cache).
+        const HRESULT hr = pipeline->create_graphics_resolved(desc, resolved);
+        VkPipeline built_pipeline = VK_NULL_HANDLE;
+        if (SUCCEEDED(hr)) built_pipeline = pipeline->build_now();
+        pipeline->Release();
+        std::printf("precompile %zu %zu %zu\n", done, jobs.size(), failed);
+        std::fflush(stdout);
+        if (FAILED(hr) || !built_pipeline) {
+            ++failed;
+            std::fprintf(stderr, "[precompile] %s: failed (hr 0x%08x, pipeline %s)\n", record->key.c_str(),
+                         static_cast<unsigned>(hr), built_pipeline ? "built" : "null");
+        } else {
+            ++built;
+            if (done % 100 == 0 || done == jobs.size())
+                std::fprintf(stderr, "[precompile] %zu/%zu %s: built in %.1f s\n", done, jobs.size(),
+                             record->key.c_str(),
+                             std::chrono::duration<double>(Clock::now() - began).count());
+        }
+    }
+    if (options.check_only) {
+        // The loop already counted the records this run cannot build (entries gone from the
+        // library, or an unusable recipe): the gr- key is computed inside build(), and a journal
+        // hit is what the build reports, so --check cannot count unjournaled pipelines here.
+        std::printf("precompile-check %zu\n", unresolvable);
+        std::fflush(stdout);
+        return 0;
+    }
+    std::fprintf(stderr, "[precompile] done: %zu built, %zu failed, %zu unresolvable, in %.0f s\n", built, failed,
+                 unresolvable, std::chrono::duration<double>(Clock::now() - began).count());
     return failed ? 2 : 0;
 }
 
