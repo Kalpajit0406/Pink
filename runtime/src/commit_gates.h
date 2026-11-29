@@ -169,10 +169,10 @@ inline bool limited_host_ram(uint64_t total_phys_bytes) {
 
 // The fork's scaled_default: the explicit value wins, else the small-host value
 // on a small host, else the large-host value.
-inline uint64_t scaled_default(std::optional<uint64_t> found, uint64_t small, uint64_t large,
+inline uint64_t scaled_default(std::optional<uint64_t> found, uint64_t small_host_value, uint64_t large,
                                bool is_small_host) {
     if (found.has_value()) return *found;
-    return is_small_host ? small : large;
+    return is_small_host ? small_host_value : large;
 }
 
 // Pool defaults (fork residency.rs:259-285, pool.rs:1276, shadow.rs:789,

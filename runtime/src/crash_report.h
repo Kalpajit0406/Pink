@@ -98,7 +98,7 @@ inline std::string locate(void* address) {
     char buf[MAX_PATH + 32];
     std::snprintf(buf, sizeof(buf), "%s+0x%llx", name,
                   static_cast<unsigned long long>(
-                      static_cast<std::uintptr_t>(address) -
+                      reinterpret_cast<std::uintptr_t>(address) -
                       reinterpret_cast<std::uintptr_t>(module)));
     return buf;
 }
@@ -129,6 +129,21 @@ inline std::string memory_at(void* address) {
     return out;
 }
 
+// RtlVirtualUnwind under SEH: the call can fault on a corrupt unwind entry.
+// A separate helper because __try is illegal in a function with C++ objects
+// (C2712) — unwind_frames holds a std::string temporary from locate(), so the
+// guarded call lives here, where every local is a scalar or a pointer.
+inline bool virtual_unwind_guarded(DWORD64 image_base, DWORD64 rip, RUNTIME_FUNCTION* fn,
+                                   CONTEXT* ctx, void** handler_data, DWORD64* establisher_frame) {
+    __try {
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, rip, fn, ctx, handler_data,
+                         establisher_frame, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // One unwound frame: module+rva of the function start when unwind data
 // exists, else the raw return address.
 inline void unwind_frames(CONTEXT* context, std::string& out) {
@@ -145,14 +160,11 @@ inline void unwind_frames(CONTEXT* context, std::string& out) {
         RUNTIME_FUNCTION* fn = RtlLookupFunctionEntry(rip, &image_base, nullptr);
         if (fn == nullptr) break;
         DWORD64 next_rip = 0;
-        __try {
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, rip, fn, &ctx, &handler_data,
-                             &establisher_frame, nullptr);
-            next_rip = ctx.Rip;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (!virtual_unwind_guarded(image_base, rip, fn, &ctx, &handler_data, &establisher_frame)) {
             out += "  (unwind faulted)\n";
             break;
         }
+        next_rip = ctx.Rip;
         if (next_rip == 0 || next_rip == rip) break;
     }
 }

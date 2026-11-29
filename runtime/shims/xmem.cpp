@@ -346,6 +346,8 @@ DWORD host_protect(DWORD p) {
 // Guarded by its own mutex: TitleVirtualAlloc runs on title threads,
 // title_free_impl on the freeing thread, and the D3D12 layer queries
 // from the submission path.
+}  // namespace (anonymous closes: gpu_ro must be ::leonida::gpu_ro, not anonymous::leonida::gpu_ro)
+
 namespace leonida::gpu_ro {
 namespace {
 std::mutex g_ro_mutex;
@@ -374,6 +376,8 @@ std::uint64_t overlap_bytes(std::uint64_t base, std::uint64_t size) {
     return g_ro_ranges.overlap_bytes(base, base + size);
 }
 }  // namespace leonida::gpu_ro
+
+namespace {
 
 // Physical pages and the windows they are mapped into. One mutex covers both tables and every map and unmap.
 //

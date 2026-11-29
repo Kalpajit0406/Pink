@@ -831,7 +831,7 @@ private:
         dispatch_cv_.notify_all();
         {
             std::unique_lock dispatch_lock(dispatch_mutex_);
-            done_cv_.wait(dispatch_lock, stop, [this] {
+            done_cv_.wait(dispatch_lock, stop, [this, stop] {
                 return stop.stop_requested() ||
                        workers_done_ >= pool_size_.load(std::memory_order_relaxed);
             });
@@ -876,7 +876,7 @@ private:
         for (;;) {
             {
                 std::unique_lock dispatch_lock(dispatch_mutex_);
-                dispatch_cv_.wait(dispatch_lock, stop, [this, &seen_generation] {
+                dispatch_cv_.wait(dispatch_lock, stop, [this, &seen_generation, stop] {
                     return stop.stop_requested() || dispatch_generation_ != seen_generation;
                 });
                 if (stop.stop_requested()) return;
@@ -1130,8 +1130,8 @@ private:
     std::vector<std::jthread> pump_workers_;
     std::atomic<std::size_t> pool_size_{0};
     std::mutex dispatch_mutex_;
-    std::condition_variable dispatch_cv_;
-    std::condition_variable done_cv_;
+    std::condition_variable_any dispatch_cv_;
+    std::condition_variable_any done_cv_;
     std::size_t dispatch_generation_ = 0;
     std::atomic<std::size_t> dispatch_voice_count_{0};
     std::atomic<std::size_t> claim_cursor_{0};
