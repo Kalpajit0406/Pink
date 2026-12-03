@@ -1,0 +1,17 @@
+diff --git a/apps/victory/src/play.rs b/apps/victory/src/play.rs
+index 9347f919..565ff2d4 100644
+--- a/apps/victory/src/play.rs
++++ b/apps/victory/src/play.rs
+@@ -187,6 +187,12 @@ const KEPT: &[&str] = &[
+     "VICTORY_MENU_MOUSE",
+     "VICTORY_VEHICLE_AUTO_CENTER",
+     "VICTORY_PROMPTS",
++    // Let through: a start's own ask, or the fix would never reach the game.
++    // (`VICTORY_SAMPLED_EVICT=1` lets slot eviction take indexed idle
++    // textures; `VICTORY_PRELOAD=1` makes every shader first. Both were
++    // cleared here before, so neither ever took effect on a fresh start.)
++    "VICTORY_SAMPLED_EVICT",
++    "VICTORY_PRELOAD",
+ ];
+ 
+ /// A `VICTORY_...` variable (in any case, as Windows reads the names) that is not a kept path.

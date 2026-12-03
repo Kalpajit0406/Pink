@@ -1,55 +1,88 @@
-# ---- never commit the game or anything made from it ----
-# (archives, executables, carved files, shaders, textures, models, audio, reports that quote game data)
-reports/
-work/
-/assets/*
-!/assets/logo.png
-!/assets/logo.svg
-carve/
-# rpf9-explorer's index cache (archive paths and entry names); see "Full-scan indexes" in docs/design.md
-RpfPreview/
-*.rpf
-*.ttpf
-*.xvd
-*.msixvc
-*.dxbc
-*.fssm
-*.spv
-*.spvasm
-*.dds
-*.bk2
-*.awc
-*.r9modeldata
-*.obj
-*.glb
-*.ogg
-*.wav
+# ---------------------------------------------------------------------------
+# RULE #1: nothing from the game (or any other proprietary source) is ever
+# committed.
+# Everything is built from files the user supplies at runtime.
+# This file is the first line of defence; `cargo xtask policy` (also run by
+# the pre-commit hook in .githooks/) is the second and is authoritative.
+# See docs/asset-policy.md.
+# ---------------------------------------------------------------------------
 
-# ---- build output and caches ----
-build/
-build-*/
-bin/
-obj/
-__pycache__/
-.pytest_cache/
-*.pyc
+# Build output
+/target/
+/tests/fixtures/*/target/
+
+# Local configuration (contains paths to YOUR files)
+/victory.toml
+
+# Places people tend to drop data into. Keep data outside the repo instead.
+/game/
+/games/
+/assets/
+/data/
+/dump/
+/dumps/
+/extracted/
+/cache/
+/out/
+
+# Executables, libraries, symbols
 *.exe
 *.dll
 *.pdb
-*.ilk
 *.lib
+*.sys
+*.obj
 *.exp
-*.log
+*.ilk
+
+# Console packages and containers
+*.xvd
+*.xvc
+*.msixvc
+*.xsp
+*.cab
+*.msi
+
+# Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
+*.bin
+# The one exception (docs/asset-policy.md): the BCPack format's constant tables.
+!/crates/victory-formats/src/bcpack-tables.bin
+*.dat
+*.pak
+*.rpf
+*.dds
+*.ktx
+*.ktx2
+*.dxbc
+*.dxil
+*.cso
+*.spv
+*.wav
+*.xma
+*.ogg
+*.opus
+*.mp3
+*.mp4
+*.bik
+*.bk2
+*.awc
+*.zip
+*.7z
+*.rar
+
+# Editor / OS noise
 .vs/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
 
-# Predictor profiles are fitted from the user's own texture pools.
-*.bcph
-*.bcph.stamp
-
-*.elf
-runtime/build_msvc/
-bin_publish/
-scratch/
-.vscode/
-gta6rt_symbols.txt
-
+# NVIDIA's own files (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA; never part of this repository)
+/nvidia-sdk/
+# AMD's own files (Get-AMD-FSR.cmd fetches them from AMD; never part of this repository)
+/amd-sdk/
+# What the F1 menu saved
+/victory-settings.txt
+/victory-settings.*.txt
+# A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
+/imgui.ini
