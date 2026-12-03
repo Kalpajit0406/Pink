@@ -1,27 +1,21 @@
-Claimed in the coordination issue as: <!-- the item ID from the open "Coordinating who works on what" issue,
-     for example TEST-17, or a link to your claim -->
+<!-- Thanks for the pull request. Please label it (pr-fix, pr-feature, pr-performance,
+pr-diagnostics, pr-refactor, pr-docs or pr-tests, plus the area labels), or put the label
+in the title, like [pr-fix]. -->
 
-Depends on: <!-- #N for every pull request this one builds on or conflicts with (see AGENTS.md; the
-     coordination issue lists the open pull requests); delete the line if it builds on none and conflicts with none -->
+Fixes #
 
-Fixes: <!-- #N for each issue this closes (GitHub closes it on merge); delete the line if it closes none -->
+## What it changes
 
-### What and why
+<!-- What was wrong, and what this does about it. -->
 
-<!-- What this changes and the problem it solves. -->
+## How it was tested
 
-### Tested
+- GPU and profile (Series X or S, resolution, DLSS, frame generation, ray tracing):
+- Before:
+- After:
+- For shader changes, the wave sizes tested (32 and/or 64 lanes):
+- `cargo test` passed for the crates it touches: yes / no
 
-<!-- What you ran and on which GPU and driver (CONTRIBUTING.md). For the shader translator: how many shaders
-     translate and pass spirv-val, before and after. -->
+## Checked for overlap
 
-GPUs tested: <!-- vendor, model, driver and OS of each GPU the GPU tests ran on, or n/a -->
-
-AI-assisted: <!-- yes or no (AGENTS.md asks a coding agent to say so) -->
-
-### Checklist
-
-- [ ] Based on current `main` and merges cleanly (a conflicting pull request is labeled `needs rebase`).
-- [ ] One topic; follow-up work goes in a new pull request.
-- [ ] No game data, keys or decryption (CONTRIBUTING.md), including in logs or reports quoted here.
-- [ ] A new translator rule is in the contract table of `docs/design.md`, with how it was confirmed.
+- [ ] I searched the open pull requests for the same issue and for the files this touches. Related: #
